@@ -34,6 +34,9 @@ import (
 	"fmt"
 	"github.com/micam/micam/internal/config"
 	"github.com/micam/micam/internal/record"
+	"image"
+	"image/draw"
+	"image/jpeg"
 	"io"
 	"math"
 	"net/http"
@@ -974,7 +977,8 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 	activeLiveStreams++
 	livePlayMu.Unlock()
 
-	allowBgCache := !direct && canBuildTranscodeCache(src, enc, true)
+	// 已有 direct=1 与 h264_qsv 秒开，前台回放不再并发拉起后台全量转码抢占核显或 CPU
+	allowBgCache := false
 
 	// 仅在非 Direct 模式且允许缓存的小文件下触发后台缓存
 	if allowBgCache && !cacheValid(dst, src) {
@@ -1333,36 +1337,13 @@ func (s *Server) buildCache(src, dst string, encArgs []string, enc, label string
 		tmp,
 	)
 
-	cmd := exec.Command(s.ffmpegPath(), args...)
+	cacheCtx, cacheCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cacheCancel()
+	cmd := exec.CommandContext(cacheCtx, s.ffmpegPath(), args...)
 	attachKillGroup(cmd)
 	job.cmd = cmd
 
 	out, err := cmd.CombinedOutput()
-	if err != nil || !hasValidMP4Structure(tmp) {
-		if enc != "libx264" {
-			logf("[cache] 硬件转码未生成有效 MP4，自动降级为 libx264 软件重试: %s", label)
-			softArgs := encoderArgs("libx264")
-			softCmdArgs := []string{
-				"-hide_banner", "-loglevel", "error",
-				"-fflags", "+genpts",
-				"-avoid_negative_ts", "make_zero",
-				"-threads", "2",
-				"-y", "-i", src,
-			}
-			softCmdArgs = append(softCmdArgs, softArgs...)
-			softCmdArgs = append(softCmdArgs,
-				"-an",
-				"-movflags", "+faststart",
-				"-f", "mp4",
-				tmp,
-			)
-			cmd = exec.Command(s.ffmpegPath(), softCmdArgs...)
-			job.cmd = cmd
-			out, err = cmd.CombinedOutput()
-			enc = "libx264"
-		}
-	}
-
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 200 {
@@ -2111,45 +2092,67 @@ func (s *Server) handleRecFrameStrip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 均匀取 n 帧，横向拼接
-	//
-	// fps = n / dur 会取到 t=0, dur/n, 2*dur/n, ... (n-1)*dur/n
-	// 最后一帧贴近末尾，视频结尾常有空洞 -> 出现黑边。
-	// 所以留 8% 余量：fps = n / (dur * 0.92)
-	fps := float64(n) / (dur * 0.92)
-
-	// 太短的视频减少帧数（避免重复帧）
+	// 控制在最多 6 帧，改用逐点快速 -ss 抽帧 + 内存横向拼接（0.5s 级，绝不整段解码）
+	if n > 6 {
+		n = 6
+	}
 	if dur < float64(n)*1.5 {
 		n = int(dur / 1.5)
 		if n < 3 {
 			n = 3
 		}
-		fps = float64(n) / (dur * 0.92)
 	}
-	stripCtx, stripCancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer stripCancel()
-	// 仅解码关键帧，避免 60 分钟 2K 视频整段软解拉爆 CPU
-	cmd := exec.CommandContext(stripCtx, s.ffmpegPath(),
-		"-hide_banner", "-loglevel", "error",
-		"-threads", "1",
-		"-skip_frame", "nokey",
-		"-i", src,
-		"-vf", fmt.Sprintf("fps=%.6f,scale=160:-2,tile=%dx1", fps, n),
-		"-frames:v", "1",
-		"-f", "image2", "-c:v", "mjpeg",
-		"-y", dst,
-	)
-	attachKillGroup(cmd)
-	var errBuf strings.Builder
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(errBuf.String())
-		if len(msg) > 150 {
-			msg = msg[:150]
+
+	var frames []image.Image
+	for i := 0; i < n; i++ {
+		ts := dur * (float64(i) + 0.5) / float64(n)
+		if dur > 1.5 && ts > dur-1.0 {
+			ts = dur - 1.0
 		}
-		writeErr(w, 500, "生成缩略图带失败: "+msg)
+		if ts < 0 {
+			ts = 0
+		}
+		fCtx, fCancel := context.WithTimeout(r.Context(), 3*time.Second)
+		cmd := exec.CommandContext(fCtx, s.ffmpegPath(),
+			"-hide_banner", "-loglevel", "error",
+			"-threads", "1",
+			"-ss", fmt.Sprintf("%.2f", ts),
+			"-i", src,
+			"-frames:v", "1",
+			"-vf", "scale=160:-2",
+			"-f", "image2", "-c:v", "mjpeg",
+			"pipe:1",
+		)
+		attachKillGroup(cmd)
+		out, err := cmd.Output()
+		fCancel()
+		if err != nil || len(out) == 0 {
+			continue
+		}
+		img, err := jpeg.Decode(bytes.NewReader(out))
+		if err == nil && img != nil {
+			frames = append(frames, img)
+		}
+	}
+	if len(frames) == 0 {
+		writeErr(w, 500, "生成缩略图带失败: 未提取到有效帧")
 		return
 	}
+
+	w0 := frames[0].Bounds().Dx()
+	h0 := frames[0].Bounds().Dy()
+	strip := image.NewRGBA(image.Rect(0, 0, w0*len(frames), h0))
+	for idx, img := range frames {
+		b := img.Bounds()
+		dstRect := image.Rect(idx*w0, 0, idx*w0+b.Dx(), b.Dy())
+		draw.Draw(strip, dstRect, img, b.Min, draw.Src)
+	}
+	var encOut bytes.Buffer
+	if err := jpeg.Encode(&encOut, strip, &jpeg.Options{Quality: 80}); err != nil {
+		writeErr(w, 500, "编码缩略图带失败: "+err.Error())
+		return
+	}
+	_ = os.WriteFile(dst, encOut.Bytes(), 0o644)
 	serveJPEG(w, dst)
 }
 
@@ -2166,100 +2169,7 @@ func (s *Server) startRecCacheWorker() {
 }
 
 func (s *Server) preCacheRecentRecordings() {
-	if s == nil || s.cfg == nil || !s.cfg.RecordEnabled {
-		return
-	}
-	// 无硬解加速器的纯 CPU 软编环境禁止后台偷跑预转码
-	encDefault, _ := s.pickFileEncoder("")
-	if encDefault == "libx264" {
-		return
-	}
-	// 用户正在交互回放时让路
-	cacheJobMu.Lock()
-	active := len(activeCacheJobs) >= 1 || time.Now().Before(userActiveUntil)
-	cacheJobMu.Unlock()
-	if active {
-		return
-	}
-
-	root := s.recRoot()
-	// 低磁盘可用空间熔断：留足最低保留空间 + 2GB 缓冲时不进行非必要后台预转码
-	if minFree := s.cfg.RecordMinFreeGB; minFree > 0 {
-		if du := record.DiskUsageOfReadOnly(root); du.Err == "" && du.FreeGB < float64(minFree)+2.0 {
-			return
-		}
-		if duCache := record.DiskUsageOfReadOnly(s.transcodeCacheDir()); duCache.Err == "" && duCache.FreeGB < float64(minFree)+2.0 {
-			return
-		}
-	}
-
-	// 缓存配额防抖水位：后台预热占用达到上限 60% 即止，留 40% 给点播回放，永不触发驱逐震荡
-	maxBytes := s.cacheMaxBytes()
-	preBudget := maxBytes * 6 / 10
-	usedBytes, _ := s.cacheUsedBytes()
-	if usedBytes >= preBudget {
-		return
-	}
-
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().Add(-24 * time.Hour)
-	dates := []string{
-		time.Now().Format("2006-01-02"),
-		time.Now().AddDate(0, 0, -1).Format("2006-01-02"),
-	}
-
-	built := 0
-	const maxPerCycle = 2
-	for _, devEntry := range entries {
-		if !devEntry.IsDir() || strings.HasPrefix(devEntry.Name(), ".") || strings.HasPrefix(devEntry.Name(), "@") {
-			continue
-		}
-		devName := devEntry.Name()
-		for _, d := range dates {
-			dateDir := filepath.Join(root, devName, d)
-			files, err := os.ReadDir(dateDir)
-			if err != nil {
-				continue
-			}
-			for i := len(files) - 1; i >= 0; i-- {
-				f := files[i]
-				if f.IsDir() || !strings.HasSuffix(strings.ToLower(f.Name()), ".mkv") {
-					continue
-				}
-				info, err := f.Info()
-				if err != nil || info.Size() < 64*1024 {
-					continue
-				}
-				// 跳过正在写入的新分片、>100MB 大分片，以及超过 24 小时的历史录像
-				if info.Size() > 100*1024*1024 || time.Since(info.ModTime()) < 20*time.Second || info.ModTime().Before(cutoff) {
-					continue
-				}
-				curUsed, _ := s.cacheUsedBytes()
-				if curUsed >= preBudget {
-					return
-				}
-				src := filepath.Join(dateDir, f.Name())
-				enc, encArgs := s.pickFileEncoder(src)
-				dst := s.findCachePath(enc, devName, d, f.Name(), src)
-				if !cacheValid(dst, src) {
-					cacheJobMu.Lock()
-					busy := len(activeCacheJobs) >= 1 || time.Now().Before(userActiveUntil)
-					cacheJobMu.Unlock()
-					if busy {
-						return
-					}
-					s.buildCache(src, dst, encArgs, enc, f.Name(), false)
-					built++
-					if built >= maxPerCycle {
-						return
-					}
-				}
-			}
-		}
-	}
+	// 已有 Direct Stream 与硬件 QSV 秒开，禁用后台周期性全量预转码，避免偷跑耗尽 CPU/HDD 寿命
 }
 
 // handleRecCacheStatus 查询指定录像是否已生成快开 MP4 缓存，未就绪时自动触发后台极速转码。
@@ -2285,35 +2195,17 @@ func (s *Server) handleRecCacheStatus(w http.ResponseWriter, r *http.Request) {
 			date = parts[1]
 		}
 	}
-	enc, encArgs := s.pickFileEncoder(src)
-	eligible := canBuildTranscodeCache(src, enc, false)
-	if !eligible {
-		writeJSON(w, 200, map[string]any{
-			"cached":   false,
-			"building": false,
-			"skipped":  true,
-		})
-		return
-	}
+	enc, _ := s.pickFileEncoder(src)
 	dst := s.findCachePath(enc, name, date, actualFileName(src, file), src)
 	if nocache {
 		_ = os.Remove(dst)
 	}
 	ready := cacheValid(dst, src)
 
-	cacheJobMu.Lock()
-	userActiveUntil = time.Now().Add(60 * time.Second)
-	_, building := activeCacheJobs[dst]
-	cacheJobMu.Unlock()
-
-	if !ready && !building {
-		go s.buildCache(src, dst, encArgs, enc, file, true)
-		building = true
-	}
-
 	writeJSON(w, 200, map[string]any{
 		"cached":   ready,
-		"building": building,
+		"building": false,
+		"skipped":  !ready,
 	})
 }
 

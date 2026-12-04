@@ -18,11 +18,12 @@ package main
 //   先转码（带进度），转完给下载链接，体验更好。
 
 import (
-	"math"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -129,30 +130,75 @@ func (s *Server) runExport(job *exportJob, src string) {
 		return
 	}
 
-	enc, encArgs := s.pickFileEncoder(src)
-
-	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
-	if job.Start > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.2f", job.Start))
+	srcExt := strings.ToLower(filepath.Ext(src))
+	rawFmt := ""
+	if srcExt == ".265" {
+		rawFmt = "hevc"
+	} else if srcExt == ".264" {
+		rawFmt = "h264"
 	}
-	args = append(args, "-i", src)
-	if job.End > 0 && job.End > job.Start {
-		args = append(args, "-t", fmt.Sprintf("%.2f", job.End-job.Start))
-	}
-	args = append(args, encArgs...)
-	args = append(args,
-		"-c:a", "aac", "-b:a", "64k",
-		"-movflags", "+faststart",
-		"-f", "mp4",
-		job.OutPath,
-	)
 
-	cmd := exec.Command(s.ffmpegPath(), args...)
-	var errBuf strings.Builder
-	cmd.Stderr = &errBuf
+	buildExportArgs := func(copyOnly bool) []string {
+		args := []string{"-hide_banner", "-loglevel", "error", "-y"}
+		if rawFmt == "" && job.Start > 0 {
+			args = append(args, "-ss", fmt.Sprintf("%.2f", job.Start))
+		}
+		if rawFmt != "" {
+			args = append(args, "-r", "20", "-f", rawFmt)
+		} else {
+			args = append(args, "-threads", "2")
+		}
+		args = append(args, "-i", src)
+		if job.End > 0 && job.End > job.Start {
+			args = append(args, "-t", fmt.Sprintf("%.2f", job.End-job.Start))
+		}
+		if copyOnly {
+			args = append(args, "-c:v", "copy")
+			if s.probeVideoCodec(src) == "hevc" || srcExt == ".265" {
+				args = append(args, "-tag:v", "hvc1")
+			}
+			args = append(args, "-an")
+		} else {
+			_, encArgs := s.pickFileEncoder(src)
+			args = append(args, encArgs...)
+			if rawFmt != "" {
+				args = append(args, "-an")
+			} else {
+				args = append(args, "-c:a", "aac", "-b:a", "64k")
+			}
+		}
+		args = append(args,
+			"-movflags", "+faststart",
+			"-f", "mp4",
+			job.OutPath,
+		)
+		return args
+	}
 
 	t0 := time.Now()
+	// 优先尝试无损极速拷贝（0 CPU 转码），失败再降级重编码
+	ctxCopy, cancelCopy := context.WithTimeout(context.Background(), 2*time.Minute)
+	cmd := exec.CommandContext(ctxCopy, s.ffmpegPath(), buildExportArgs(true)...)
+	attachKillGroup(cmd)
+	var errBuf strings.Builder
+	cmd.Stderr = &errBuf
 	err := cmd.Run()
+	cancelCopy()
+	encLabel := "copy"
+
+	if err != nil {
+		_ = os.Remove(job.OutPath)
+		errBuf.Reset()
+		enc, _ := s.pickFileEncoder(src)
+		encLabel = enc
+		ctxEnc, cancelEnc := context.WithTimeout(context.Background(), 5*time.Minute)
+		cmdEnc := exec.CommandContext(ctxEnc, s.ffmpegPath(), buildExportArgs(false)...)
+		attachKillGroup(cmdEnc)
+		cmdEnc.Stderr = &errBuf
+		err = cmdEnc.Run()
+		cancelEnc()
+	}
+
 	if err != nil {
 		msg := strings.TrimSpace(errBuf.String())
 		if len(msg) > 300 {
@@ -178,7 +224,7 @@ func (s *Server) runExport(job *exportJob, src string) {
 	exportMu.Unlock()
 
 	logf("[export] %s 完成: %.1fMB (%.1fs, %s), 耗时 %v",
-		job.ID, job.SizeMB, job.Duration, enc, time.Since(t0).Round(time.Second))
+		job.ID, job.SizeMB, job.Duration, encLabel, time.Since(t0).Round(time.Second))
 
 	// 通知
 	s.notify.Send(notify.Event{

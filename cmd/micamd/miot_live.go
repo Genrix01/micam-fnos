@@ -169,9 +169,30 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 		finishStream func()
 	)
 	if useHub {
-		// 单连接广播 Hub 模式：直接订阅录像进程推送的实时帧，绝不中断后台双摄录像，也支持多路同时观看
+		// 单连接广播 Hub 模式：
+		// 按 (did, channel) 维度去重（允许 ch1 主摄与 ch2 副摄同时各跑 1 条实现双摄同屏，
+		// 但同通道新请求进来立刻 cancel 旧进程，彻底杜绝切换画质/刷新导致的残留 ffmpeg 堆积！）
+		hubStreamKey := did + "#hub#" + ch
 		ctx, cancel = context.WithCancel(r.Context())
-		defer cancel()
+		done := make(chan struct{})
+		miotStreamMu.Lock()
+		oldCancel := miotStreamCtx[hubStreamKey]
+		miotStreamCtx[hubStreamKey] = cancel
+		miotStreamWG[hubStreamKey] = done
+		miotStreamMu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		defer func() {
+			cancel()
+			miotStreamMu.Lock()
+			if miotStreamWG[hubStreamKey] == done {
+				delete(miotStreamCtx, hubStreamKey)
+				delete(miotStreamWG, hubStreamKey)
+			}
+			miotStreamMu.Unlock()
+			close(done)
+		}()
 		finishStream = func() {}
 	} else {
 		// 直连模式（未开启录像）：摄像头同一时刻只接受一条 PPCS 连接，按串行化管理
@@ -305,6 +326,7 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 	startAt := time.Now()
 	skipN := 0 // 极速首帧优化：首帧一解码立即推送给前端，零丢弃等待
 
+	readLoop:
 	for {
 		n, rerr := stdout.Read(readBuf)
 		if n > 0 {
@@ -369,13 +391,16 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 					"Content-Type: image/jpeg\r\n" +
 					"Content-Length: " + strconv.Itoa(len(frame)) + "\r\n\r\n"
 				if _, werr := w.Write([]byte(head)); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				if _, werr := w.Write(frame); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				if _, werr := w.Write([]byte("\r\n")); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				sent++
 				sentBytes += len(frame)

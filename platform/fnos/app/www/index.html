@@ -21527,7 +21527,7 @@ function playRecFile(target, seekSec){
     pollAttempts++;
     api(statusUrl).then(function(res){
       if(thisLoadSeq !== recLoadSeq) return;
-      if(res && res.cached){
+      if(res && (res.cached || res.skipped)){
         return;
       }
       if(pollAttempts < 20){

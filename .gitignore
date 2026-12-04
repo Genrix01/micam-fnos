@@ -1,6 +1,5 @@
 
-# **13.8 MB 的二进制被误提交进仓库**（commit 6b33456）。
-accounts.json
+# **13.8 MB 鐨勪簩杩涘埗琚鎻愪氦杩涗粨搴?*锛坈ommit 6b33456锛夈€?accounts.json
 dist/
 docs/snapshots/
 .DS_Store
@@ -8,8 +7,7 @@ docs/snapshots/
 .env
 *.exe
 *.fpk
-# `go build ./cmd/micamd` 默认把二进制输出到**当前目录**，即 ./micamd。
-.idea/
+# `go build ./cmd/micamd` 榛樿鎶婁簩杩涘埗杈撳嚭鍒?*褰撳墠鐩綍**锛屽嵆 ./micamd銆?.idea/
 *.log
 /micamd
 *.out
@@ -28,28 +26,18 @@ sources.json
 /tmp/
 *_token.cfg
 .vscode/
-# 一次性分析用的文件快照（2026-10-12）
-# 临时
-# ⚠️ 仓库根目录的编译产物（2026-10-13 补）
-# 凭据（重要！）
-# 原来只忽略了 platform/fnos/app/server/ 下的那一份，于是根目录这份
-# 如需从历史彻底移除，需 git filter-repo（会改写历史，须与协作者协调）。
-# 小米官方闭源库，不随仓库分发（用 scripts/fetch-miot-lib.sh）
-# 有了 git 提交之后就没用了 —— git 本身就是更好的、带哈希、可寻址的快照。
-# 构建产物
-# 注：已误提交进 0637298（1.6MB，其中 index.html 793KB 是构建产物的冗余拷贝）。
-# 编译产物
-# 编译的二进制（构建时生成）
-# 编辑器
-# 这些是「工作区有未提交改动、需要固定基线」时的临时拷贝，不是源码。
-
+# 涓€娆℃€у垎鏋愮敤鐨勬枃浠跺揩鐓э紙2026-10-12锛?# 涓存椂
+# 鈿狅笍 浠撳簱鏍圭洰褰曠殑缂栬瘧浜х墿锛?026-10-13 琛ワ級
+# 鍑嵁锛堥噸瑕侊紒锛?# 鍘熸潵鍙拷鐣ヤ簡 platform/fnos/app/server/ 涓嬬殑閭ｄ竴浠斤紝浜庢槸鏍圭洰褰曡繖浠?# 濡傞渶浠庡巻鍙插交搴曠Щ闄わ紝闇€ git filter-repo锛堜細鏀瑰啓鍘嗗彶锛岄』涓庡崗浣滆€呭崗璋冿級銆?# 灏忕背瀹樻柟闂簮搴擄紝涓嶉殢浠撳簱鍒嗗彂锛堢敤 scripts/fetch-miot-lib.sh锛?# 鏈変簡 git 鎻愪氦涔嬪悗灏辨病鐢ㄤ簡 鈥斺€?git 鏈韩灏辨槸鏇村ソ鐨勩€佸甫鍝堝笇銆佸彲瀵诲潃鐨勫揩鐓с€?# 鏋勫缓浜х墿
+# 娉細宸茶鎻愪氦杩?0637298锛?.6MB锛屽叾涓?index.html 793KB 鏄瀯寤轰骇鐗╃殑鍐椾綑鎷疯礉锛夈€?# 缂栬瘧浜х墿
+# 缂栬瘧鐨勪簩杩涘埗锛堟瀯寤烘椂鐢熸垚锛?# 缂栬緫鍣?# 杩欎簺鏄€屽伐浣滃尯鏈夋湭鎻愪氦鏀瑰姩銆侀渶瑕佸浐瀹氬熀绾裤€嶆椂鐨勪复鏃舵嫹璐濓紝涓嶆槸婧愮爜銆?
 # Local security & build guards
 *.so
 *.dylib
 *.token
 *.orig
 *.bak
-micamd
+/micamd
 micamd-*
 miot-oauth.json
 accounts.json

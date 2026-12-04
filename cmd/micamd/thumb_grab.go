@@ -171,8 +171,8 @@ func (s *Server) grabFrameViaMiotWidth(did string, width int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), thumbGrabTimeout)
 	defer cancel()
 
-	// 单线程只解码/输出首帧后立即退出，避免后台抓图多帧编码打满 CPU
-	cmd := exec.CommandContext(ctx, miot.PythonBin(),
+	// 单线程只解码/输出首帧后立即退出，避免后台抓图多帧编码打满 CPU；若录像广播 Hub 活跃则直接复用零抢占
+	grabArgs := []string{
 		sidecar,
 		"--lib", libPath,
 		"--token", token,
@@ -188,7 +188,11 @@ func (s *Server) grabFrameViaMiotWidth(did string, width int) ([]byte, error) {
 		"--threads", "1",
 		"--max-frames", "1",
 		"--out", "-",
-	)
+	}
+	if hubSock, ok := s.activeMiotHubSock(did); ok {
+		grabArgs = append(grabArgs, "--hub-sock", hubSock)
+	}
+	cmd := exec.CommandContext(ctx, miot.PythonBin(), grabArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil && cmd.Process.Pid > 0 {

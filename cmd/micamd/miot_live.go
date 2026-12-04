@@ -17,6 +17,7 @@ package main
 //   GET /api/miot/cameras                    官方通道可见的摄像头
 
 import (
+	"context"
 	"strings"
 	"encoding/json"
 	"fmt"
@@ -157,16 +158,31 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 		"--out", "-",
 	}
 
-	// 每设备串行化：摄像头同一时刻只接受一条 PPCS 连接。
-	//    若后台录像正在运行，主动让出连接，保证用户实时流优先秒开。
-	s.yieldCameraForLive(did)
+	hubSock, useHub := s.activeMiotHubSock(did)
+	if useHub {
+		args = append(args, "--hub-sock", hubSock)
+	}
 
-	ctx, cancel, finishStream := beginMiotStream(r.Context(), did, ch)
-	defer cancel()
-	defer func() {
-		finishStream()
-		go s.resumeRecordingIfNeeded(did)
-	}()
+	var (
+		ctx          context.Context
+		cancel       context.CancelFunc
+		finishStream func()
+	)
+	if useHub {
+		// 单连接广播 Hub 模式：直接订阅录像进程推送的实时帧，绝不中断后台双摄录像，也支持多路同时观看
+		ctx, cancel = context.WithCancel(r.Context())
+		defer cancel()
+		finishStream = func() {}
+	} else {
+		// 直连模式（未开启录像）：摄像头同一时刻只接受一条 PPCS 连接，按串行化管理
+		s.yieldCameraForLive(did)
+		ctx, cancel, finishStream = beginMiotStream(r.Context(), did, ch)
+		defer cancel()
+		defer func() {
+			finishStream()
+			go s.resumeRecordingIfNeeded(did)
+		}()
+	}
 
 	cmd := exec.CommandContext(ctx, miot.PythonBin(), args...)
 	// 独立进程组：超时时能连 ffmpeg 子进程一起杀掉，不留孤儿。
@@ -182,7 +198,26 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err == nil {
-		registerMiotStreamStdin(did, ch, stdinPipe)
+		if useHub {
+			// 在 Hub 模式下仍允许前端调用 /api/miot/channel 无缝切换镜头
+			miotStreamMu.Lock()
+			miotActiveStreams[did] = &miotActiveStream{
+				did:     did,
+				channel: ch,
+				stdin:   stdinPipe,
+			}
+			miotStreamMu.Unlock()
+			defer func() {
+				miotStreamMu.Lock()
+				if cur, ok := miotActiveStreams[did]; ok && cur != nil && cur.stdin == stdinPipe {
+					delete(miotActiveStreams, did)
+				}
+				miotStreamMu.Unlock()
+				_ = stdinPipe.Close()
+			}()
+		} else {
+			registerMiotStreamStdin(did, ch, stdinPipe)
+		}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

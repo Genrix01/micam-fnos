@@ -11535,7 +11535,7 @@ function openModal(title, bodyHTML, onReady){
 function closeModal(){
   try {
     var v = document.getElementById('evdVideo');
-    if(v){ v.pause(); v.src = ''; }
+    if(v){ v.pause(); v.removeAttribute('src'); v.load(); }
   } catch(e){}
   if(_modalEl){
     _modalEl.remove();
@@ -11869,13 +11869,26 @@ function openReplayDrawer(dev, file, offSec, timeStr, titleStr, did){
   };
   
   var off = parseFloat(offSec) || 0;
-  if(file){
-    var vUrl = apiUrl('/api/recordings/play?name=' + encodeURIComponent(targetDev || '')
-      + '&file=' + encodeURIComponent(file)
-      + (off > 0 ? '&t=' + off.toFixed(1) : ''));
-    videoEl.src = vUrl;
+  function loadDrawerVideo(urlStr){
+    var finalUrl = withDirectParam(apiUrl(urlStr), true);
+    videoEl.onerror = function(){
+      if(videoEl.src && videoEl.src.indexOf('direct=1') >= 0){
+        window._hevcDirectFailed = true;
+        videoEl.onerror = null;
+        videoEl.src = stripDirectParam(videoEl.src);
+        videoEl.load();
+        videoEl.play().catch(function(){});
+      }
+    };
+    videoEl.src = finalUrl;
     videoEl.load();
     videoEl.play().catch(function(){});
+  }
+  if(file){
+    var vUrl = '/api/recordings/play?name=' + encodeURIComponent(targetDev || '')
+      + '&file=' + encodeURIComponent(file)
+      + (off > 0 ? '&t=' + off.toFixed(1) : '');
+    loadDrawerVideo(vUrl);
   } else if(timeStr && targetDev) {
     var date = timeStr.slice(0, 10);
     callApi('/api/recordings/list?name=' + encodeURIComponent(targetDev) + '&date=' + encodeURIComponent(date))
@@ -11898,12 +11911,10 @@ function openReplayDrawer(dev, file, offSec, timeStr, titleStr, did){
           targetFile = files[0];
         }
         if(targetFile){
-          var vUrl = apiUrl('/api/recordings/play?name=' + encodeURIComponent(targetDev)
+          var vUrl = '/api/recordings/play?name=' + encodeURIComponent(targetDev)
             + '&file=' + encodeURIComponent(targetFile.name)
-            + (seekInFile > 0 ? '&t=' + seekInFile.toFixed(1) : ''));
-          videoEl.src = vUrl;
-          videoEl.load();
-          videoEl.play().catch(function(){});
+            + (seekInFile > 0 ? '&t=' + seekInFile.toFixed(1) : '');
+          loadDrawerVideo(vUrl);
         } else {
           toast('未找到该时段的录像文件', 'warn');
         }
@@ -11922,7 +11933,7 @@ function closeReplayDrawer(){
   el.classList.remove('is-open');
   var videoEl = document.getElementById('drawerVideo');
   if(videoEl){
-    try { videoEl.pause(); videoEl.src = ''; } catch(e){}
+    try { videoEl.pause(); videoEl.removeAttribute('src'); videoEl.load(); } catch(e){}
   }
 }
 
@@ -12335,6 +12346,7 @@ function render(){
   syncRouteToUrl();
   if(page !== "live") stopLive();
   if(page !== "grid") stopGrid();
+  if(page !== "recordings") stopReplay();
   var c = $("#content");
   if(c && page !== lastRenderedPage){
     lastRenderedPage = page;
@@ -15048,10 +15060,19 @@ function openEventDetail(ev){
       var baseOff = (typeof targetSec === 'number' && targetSec >= 0)
         ? targetSec
         : Math.max(0, (ev.recOff || 0) - 2);
-      var playUrl = apiUrl('/api/recordings/play?name=' + encodeURIComponent(ev.device || '')
+      var playUrl = withDirectParam(apiUrl('/api/recordings/play?name=' + encodeURIComponent(ev.device || '')
         + '&file=' + encodeURIComponent(ev.recFile)
-        + (baseOff > 0 ? '&t=' + baseOff.toFixed(1) : ''));
+        + (baseOff > 0 ? '&t=' + baseOff.toFixed(1) : '')), true);
       if(!v.src || v.src.indexOf(encodeURIComponent(ev.recFile)) < 0){
+        v.onerror = function(){
+          if(v.src && v.src.indexOf('direct=1') >= 0){
+            window._hevcDirectFailed = true;
+            v.onerror = null;
+            v.src = stripDirectParam(v.src);
+            v.load();
+            v.play().catch(function(){});
+          }
+        };
         v.src = playUrl;
         v.load();
         v.playbackRate = currentSpeed;
@@ -20079,6 +20100,76 @@ function stopGrid(){
   });
 }
 
+// 探测当前浏览器是否原生支持 HEVC MP4（Jellyfin Direct Stream 直解免转码）
+function canDirectPlayHEVC(){
+  if(window._hevcDirectFailed) return false;
+  if(typeof window._hevcDirectOk === 'boolean') return window._hevcDirectOk;
+  try {
+    var v = document.createElement('video');
+    var ok = !!(v && typeof v.canPlayType === 'function' && (
+      v.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') ||
+      v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+      v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+    ));
+    window._hevcDirectOk = ok;
+    return ok;
+  } catch(e){
+    window._hevcDirectOk = false;
+    return false;
+  }
+}
+
+function withDirectParam(url, allowDirect){
+  if(!url || !allowDirect || !canDirectPlayHEVC()) return url;
+  if(url.indexOf('direct=') >= 0) return url;
+  return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'direct=1';
+}
+
+function stripDirectParam(url){
+  if(!url) return url;
+  var cleaned = url.replace(/([?&])direct=1(&|$)/, function(m, p1, p2){
+    return p2 === '&' ? p1 : '';
+  }).replace(/[?&]$/, '');
+  return cleaned + (cleaned.indexOf('?') >= 0 ? '&' : '?') + 'direct=0';
+}
+
+// stopReplay 离开回放页或页面销毁时彻底释放主/副回放视频流与定时器，防止后台 ffmpeg 空转。
+function stopReplay(){
+  try {
+    if(typeof recLoadSeq !== 'undefined') recLoadSeq++;
+    if(typeof recCachePollTimer !== 'undefined' && recCachePollTimer){
+      clearTimeout(recCachePollTimer);
+      recCachePollTimer = null;
+    }
+    if(window._recWatchdogTimer){
+      clearTimeout(window._recWatchdogTimer);
+      window._recWatchdogTimer = null;
+    }
+    window._currentRecKey = '';
+    ['recVideo', 'recVideoSub', 'drawerVideo', 'evdVideo'].forEach(function(id){
+      var el = document.getElementById(id);
+      if(el){
+        try {
+          el.onerror = null;
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+          if(el.dataset) el.dataset.peerKey = '';
+        } catch(e){}
+      }
+    });
+  } catch(e){}
+}
+
+if(!window._micamPagehideBound){
+  window._micamPagehideBound = true;
+  window.addEventListener('pagehide', function(){
+    try { stopLive(); } catch(e){}
+    try { stopGrid(); } catch(e){}
+    try { stopReplay(); } catch(e){}
+  });
+}
+
 // ===== 云台控制 =====
 function ptzStatus(){
   var info = $("#ptzInfo");
@@ -20931,19 +21022,22 @@ function bindReplay(c){
   var ff = document.getElementById('btnFrameFwd');
   if(ff) ff.onclick = function(){ stepFrame(1); };
 
-  // 键盘 ←/→ 逐帧，空格播放/暂停（输入框内不拦截）
-  document.addEventListener('keydown', function(e){
-    if(page !== 'recordings') return;
-    var tg = e.target || {};
-    if(/^(INPUT|SELECT|TEXTAREA)$/.test(tg.tagName || '')) return;
-    if(e.key === 'ArrowLeft'){ e.preventDefault(); stepFrame(-1); }
-    else if(e.key === 'ArrowRight'){ e.preventDefault(); stepFrame(1); }
-    else if(e.code === 'Space' || e.key === ' '){
-      e.preventDefault();
-      var v2 = document.getElementById('recVideo');
-      if(v2){ if(v2.paused){ v2.play().catch(function(){}); } else { v2.pause(); } }
-    }
-  });
+  // 键盘 ←/→ 逐帧，空格播放/暂停（仅绑定一次，输入框内不拦截）
+  if(!window._recKeydownBound){
+    window._recKeydownBound = true;
+    document.addEventListener('keydown', function(e){
+      if(page !== 'recordings') return;
+      var tg = e.target || {};
+      if(/^(INPUT|SELECT|TEXTAREA)$/.test(tg.tagName || '')) return;
+      if(e.key === 'ArrowLeft'){ e.preventDefault(); stepFrame(-1); }
+      else if(e.key === 'ArrowRight'){ e.preventDefault(); stepFrame(1); }
+      else if(e.code === 'Space' || e.key === ' '){
+        e.preventDefault();
+        var v2 = document.getElementById('recVideo');
+        if(v2){ if(v2.paused){ v2.play().catch(function(){}); } else { v2.pause(); } }
+      }
+    });
+  }
 
   // ---- 截图当前画面（用户反馈第 5 条）----
   // 用于举报/留证：把 video 当前帧画到 canvas 再下载为 PNG。
@@ -21173,13 +21267,22 @@ function syncDualReplayPeer(f, seekSec){
     if(typeof seekSec === 'number' && isFinite(seekSec) && seekSec > 0){
       pUrl += '&t=' + encodeURIComponent(seekSec.toFixed(1));
     }
-    var fullUrl = apiUrl(pUrl);
-    var pKey = peerDev + '/' + (peer.date || '') + '/' + peer.name + '@' + (seekSec || 0);
+    var fullUrl = withDirectParam(apiUrl(pUrl), true);
+    var pKey = peerDev + '/' + (peer.date || '') + '/' + peer.name + '@' + (seekSec || 0) + '#' + (canDirectPlayHEVC() ? 'd1' : 'd0');
     if(subV.dataset.peerKey === pKey && subV.src){
       subV.play().catch(function(){});
       return;
     }
     subV.dataset.peerKey = pKey;
+    subV.onerror = function(){
+      if(subV.src && subV.src.indexOf('direct=1') >= 0){
+        window._hevcDirectFailed = true;
+        subV.onerror = null;
+        subV.src = stripDirectParam(subV.src);
+        subV.load();
+        subV.play().catch(function(){});
+      }
+    };
     subV.src = fullUrl;
     subV.playbackRate = mainV.playbackRate || 1;
     subV.load();
@@ -21231,7 +21334,7 @@ function playRecFile(target, seekSec){
   if(doSeek && seekSec > 0){
     playUrl += '&t=' + encodeURIComponent(seekSec.toFixed(1));
   }
-  var targetSrc = apiUrl(playUrl);
+  var targetSrc = withDirectParam(apiUrl(playUrl), true);
   var targetAbsUrl = '';
   try { targetAbsUrl = new URL(targetSrc, location.href).href; } catch(e){ targetAbsUrl = targetSrc; }
 
@@ -21292,6 +21395,15 @@ function playRecFile(target, seekSec){
       if(thisLoadSeq !== recLoadSeq) return;
       var err = v.error;
       if(!v.src || !err || err.code === 1 || err.code === 20 || (err.message && err.message.indexOf('abort') >= 0)){
+        return;
+      }
+      if(v.src.indexOf('direct=1') >= 0 && (err.code === 3 || err.code === 4)){
+        window._hevcDirectFailed = true;
+        toast('播放端不支持直解，已自动切换兼容模式', 'info');
+        targetSrc = stripDirectParam(targetSrc);
+        v.src = targetSrc;
+        v.load();
+        v.play().catch(function(){});
         return;
       }
       console.warn('[recordings] 播放遇到微小抖动 (code=' + err.code + ')，正在自愈连接…', err);
@@ -21400,6 +21512,10 @@ function playRecFile(target, seekSec){
   }
 
   startDirectPlay();
+
+  if(canDirectPlayHEVC()){
+    return;
+  }
 
   var statusUrl = '/api/recordings/cache-status?name=' + encodeURIComponent(devName)
     + '&file=' + encodeURIComponent(f.name)

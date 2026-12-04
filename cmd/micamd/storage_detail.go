@@ -273,7 +273,9 @@ func (s *Server) handleStorageDetail(w http.ResponseWriter, r *http.Request) {
 	// 既保留 3 台全量展示，又能对上账。
 	known := map[string]bool{}
 	for _, rc := range rawCams {
-		known[safeDirName(rc.Name)] = true
+		for _, dn := range cameraDirNames(rc.Name) {
+			known[dn] = true
+		}
 	}
 	var orphanBytes int64
 	orphanFiles := 0

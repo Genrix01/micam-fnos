@@ -58,6 +58,15 @@ func safeDirName(name string) string {
 	return n
 }
 
+// cameraDirNames 返回单台设备关联的录像目录名（含双摄副摄目录）。
+func cameraDirNames(devName string) []string {
+	base := safeDirName(devName)
+	if strings.HasSuffix(base, "_副摄") {
+		return []string{base}
+	}
+	return []string{base, base + "_副摄"}
+}
+
 // estimateRecordHours 按剩余空间估算可录小时数。
 //
 // 工程假设：每路录像约 250KB/s（约 880MB/小时）。
@@ -125,49 +134,51 @@ func (s *Server) collectCamStorageForRoots(roots []string) ([]camStorage, int, i
 			Recording: active[d.Did],
 		}
 
-		dirName := safeDirName(d.Name)
+		dirNames := cameraDirNames(d.Name)
 		var camBytes int64
 		var camFiles int
 		seenDirs := make(map[string]bool)
 
-		for _, r := range roots {
-			if r == "" {
-				continue
-			}
-			dir := filepath.Clean(filepath.Join(r, dirName))
-			if seenDirs[dir] {
-				continue
-			}
-			seenDirs[dir] = true
-			if _, err := os.Stat(dir); err != nil {
-				continue
-			}
-			_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
-				if err != nil || info == nil {
-					return nil
+		for _, dirName := range dirNames {
+			for _, r := range roots {
+				if r == "" {
+					continue
 				}
-				if info.IsDir() {
-					if p != dir && strings.HasPrefix(info.Name(), ".") {
-						return filepath.SkipDir
+				dir := filepath.Clean(filepath.Join(r, dirName))
+				if seenDirs[dir] {
+					continue
+				}
+				seenDirs[dir] = true
+				if _, err := os.Stat(dir); err != nil {
+					continue
+				}
+				_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+					if err != nil || info == nil {
+						return nil
+					}
+					if info.IsDir() {
+						if p != dir && strings.HasPrefix(info.Name(), ".") {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+					if strings.HasPrefix(info.Name(), ".") || !isVideoFile(info.Name()) {
+						return nil
+					}
+					camFiles++
+					camBytes += info.Size()
+					mt := info.ModTime()
+					if cs.newestTime.IsZero() || mt.After(cs.newestTime) {
+						cs.newestTime = mt
+						cs.LastFile = info.Name()
+						cs.LastTime = mt.Format("2006-01-02 15:04:05")
+					}
+					if cs.oldestTime.IsZero() || mt.Before(cs.oldestTime) {
+						cs.oldestTime = mt
 					}
 					return nil
-				}
-				if strings.HasPrefix(info.Name(), ".") || !isVideoFile(info.Name()) {
-					return nil
-				}
-				camFiles++
-				camBytes += info.Size()
-				mt := info.ModTime()
-				if cs.newestTime.IsZero() || mt.After(cs.newestTime) {
-					cs.newestTime = mt
-					cs.LastFile = info.Name()
-					cs.LastTime = mt.Format("2006-01-02 15:04:05")
-				}
-				if cs.oldestTime.IsZero() || mt.Before(cs.oldestTime) {
-					cs.oldestTime = mt
-				}
-				return nil
-			})
+				})
+			}
 		}
 
 		cs.Files = camFiles

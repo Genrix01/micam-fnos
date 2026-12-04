@@ -218,10 +218,12 @@ func (s *Server) scanSingleRecFile(devName, date, file string) ([]event.Event, e
 		startTime = fi.ModTime().Add(-5 * time.Minute)
 	}
 
-	// 查找该设备的 did
+	// 查找该设备的 did（兼容双摄 _副摄 目录）
 	did := ""
+	baseDev := strings.TrimSuffix(devName, "_副摄")
 	for _, d := range s.allCameras() {
-		if d.Name == devName || sanitizeName(d.Name) == devName {
+		if d.Name == devName || sanitizeName(d.Name) == devName ||
+			d.Name == baseDev || sanitizeName(d.Name) == baseDev {
 			did = d.Did
 			break
 		}

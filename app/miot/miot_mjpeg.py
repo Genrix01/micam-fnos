@@ -18,7 +18,7 @@
   python3 miot_mjpeg.py --token T --did D --model M --ip IP --channel 1 \
                         --ffmpeg /usr/bin/ffmpeg --out -
 """
-import argparse, os, signal, subprocess, sys, threading, time
+import argparse, os, signal, socket, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from miot_camera import MiotCamera, find_lib   # noqa: E402
 
@@ -48,17 +48,23 @@ def main():
     ap.add_argument("--qv", type=int, default=6,
                     help="JPEG 质量（2=最好最大，31=最差最小）。默认 6")
     ap.add_argument("--infmt", default="auto", help="输入码流格式: auto / h264 / hevc")
+    ap.add_argument("--hub-sock", default="", help="可选：复用录像进程广播的 Unix Socket，不新建 PPCS 连接")
     args = ap.parse_args()
 
-    lib = find_lib(args.lib)
-    if not lib:
-        sys.stderr.write("找不到 libmiot_camera_lite.so\n"); return 2
+    use_hub = bool(args.hub_sock and os.path.exists(args.hub_sock))
+    cam = None
+    hub_conn = None
+    hub_conn_lock = threading.Lock()
+    if not use_hub:
+        lib = find_lib(args.lib)
+        if not lib:
+            sys.stderr.write("找不到 libmiot_camera_lite.so\n"); return 2
 
-    try:
-        cam = MiotCamera(lib, args.host, args.client_id, args.token)
-        cam.open(args.did, args.model, args.ip, max(1, int(args.channels)), [])
-    except Exception as e:
-        sys.stderr.write("初始化失败: %s\n" % e); return 3
+        try:
+            cam = MiotCamera(lib, args.host, args.client_id, args.token)
+            cam.open(args.did, args.model, args.ip, max(1, int(args.channels)), [])
+        except Exception as e:
+            sys.stderr.write("初始化失败: %s\n" % e); return 3
 
     ff = None
     ff_lock = threading.Lock()
@@ -74,11 +80,15 @@ def main():
                 try: ff.kill()
                 except Exception: pass
                 ff = None
-        try:
-            cam.stop()
-            cam.free()
-        except Exception:
-            pass
+        if hub_conn is not None:
+            try: hub_conn.close()
+            except Exception: pass
+        if cam is not None:
+            try:
+                cam.stop()
+                cam.free()
+            except Exception:
+                pass
 
     def sig_handler(signum, frame):
         sys.stderr.write("[miot] 收到退出信号(%s)，正常释放 PPCS 会话与资源\n" % signum)
@@ -110,6 +120,12 @@ def main():
                     pass
                 try:
                     old_ff.kill()
+                except Exception:
+                    pass
+        if use_hub and hub_conn is not None:
+            with hub_conn_lock:
+                try:
+                    hub_conn.sendall(("SUB %d\n" % (new_want + 1)).encode("ascii"))
                 except Exception:
                     pass
 
@@ -195,16 +211,59 @@ def main():
         except Exception:
             pass
 
-    cam._on_frame = writer
+    if use_hub:
+        def recv_exact(sock, size):
+            buf = bytearray()
+            while len(buf) < size and not stop["v"]:
+                chunk = sock.recv(size - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf) if len(buf) == size else None
 
-    # 按官方格式：每通道一个 quality + 终止 0
-    _q = [int(x) for x in args.quality.split(",") if x.strip()] or [3]
-    _nch = max(1, int(args.channels))
-    rc = cam.start((_q * _nch)[:_nch], channel_count=_nch)
-    sys.stderr.write("[start] rc=%d\n" % rc)
-    if rc != 0:
-        cleanup()
-        return 5
+        try:
+            hub_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            hub_conn.connect(args.hub_sock)
+            hub_conn.sendall(("SUB %d\n" % (want + 1)).encode("ascii"))
+            sys.stderr.write("[hub-client] 已接入本机录像帧广播通道 channel=%d (%s)\n" % (want + 1, args.hub_sock))
+            sys.stderr.flush()
+        except Exception as e:
+            sys.stderr.write("[hub-client] 连接广播失败: %s\n" % e)
+            cleanup()
+            return 5
+
+        def hub_reader():
+            try:
+                while not stop["v"]:
+                    hdr = recv_exact(hub_conn, 7)
+                    if not hdr:
+                        break
+                    magic, codec, ch, length = struct.unpack(">BBBI", hdr)
+                    if magic != 0xAA or length <= 0 or length > 8 * 1024 * 1024:
+                        break
+                    payload = recv_exact(hub_conn, length)
+                    if not payload:
+                        break
+                    writer(codec, ch, 0, payload)
+            except Exception:
+                pass
+            finally:
+                stop["v"] = True
+                started_event.set()
+
+        ht = threading.Thread(target=hub_reader, daemon=True)
+        ht.start()
+    else:
+        cam._on_frame = writer
+
+        # 按官方格式：每通道一个 quality + 终止 0
+        _q = [int(x) for x in args.quality.split(",") if x.strip()] or [3]
+        _nch = max(1, int(args.channels))
+        rc = cam.start((_q * _nch)[:_nch], channel_count=_nch)
+        sys.stderr.write("[start] rc=%d\n" % rc)
+        if rc != 0:
+            cleanup()
+            return 5
 
     out = sys.stdout.buffer if args.out == "-" else open(args.out, "wb")
 

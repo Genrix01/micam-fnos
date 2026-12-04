@@ -55,6 +55,32 @@ var (
 	miotRecJobs   = map[string]*miotRecJob{} // did -> job
 )
 
+// miotHubSockPath 返回某设备录像广播 Hub 的本机 Unix Socket 路径。
+func (s *Server) miotHubSockPath(did string) string {
+	return filepath.Join(s.dataDir, "run", "miot_hub_"+sanitizeName(did)+".sock")
+}
+
+// activeMiotHubSock 检查该设备当前是否有正在运行的录像帧广播 Hub。
+func (s *Server) activeMiotHubSock(did string) (string, bool) {
+	miotRecJobsMu.Lock()
+	job, ok := miotRecJobs[did]
+	miotRecJobsMu.Unlock()
+	if !ok || job == nil {
+		return "", false
+	}
+	job.mu.Lock()
+	stopped := job.stopped
+	job.mu.Unlock()
+	if stopped {
+		return "", false
+	}
+	sock := s.miotHubSockPath(did)
+	if _, err := os.Stat(sock); err != nil {
+		return "", false
+	}
+	return sock, true
+}
+
 // startRecordingMiot 用官方通道开始录像（含自动重连）。
 func (s *Server) startRecordingMiot(dev *xiaomi.Device) error {
 	if _, ok := miotBound(); !ok {
@@ -179,6 +205,8 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 			_ = os.MkdirAll(curDir2, 0o755)
 			extraArgs = append(extraArgs, "--out2", curDir2)
 		}
+		hubSock := s.miotHubSockPath(j.did)
+		_ = os.MkdirAll(filepath.Dir(hubSock), 0o700)
 		cmdArgs := []string{
 			sidecar,
 			"--lib", libPath,
@@ -192,6 +220,7 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 			"--segment", fmt.Sprint(j.segment),
 			"--out", curDir,
 			"--ffmpeg", s.ffmpegPath(),
+			"--hub-sock", hubSock,
 		}
 		cmdArgs = append(cmdArgs, extraArgs...)
 		cmd := exec.CommandContext(ctx, miot.PythonBin(), cmdArgs...)

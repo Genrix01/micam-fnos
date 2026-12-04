@@ -22,7 +22,7 @@
   4  创建摄像头失败
   5  启动失败
 """
-import argparse, ctypes, os, signal, subprocess, sys, threading, time
+import argparse, ctypes, os, queue, signal, socket, struct, subprocess, sys, threading, time
 from ctypes import (CDLL, CFUNCTYPE, POINTER, Structure, byref, c_bool,
                     c_char_p, c_int, c_uint8, c_uint32, c_uint64, c_void_p)
 
@@ -191,6 +191,7 @@ class MiotCamera:
             buf = ctypes.string_at(data, h.length)
             # 用帧自带的 channel 优先；为 0 时用注册时的通道号
             ch = h.channel if h.channel else reg_channel
+            self._last_frame_type = h.frame_type
             self._on_frame(h.codec_id, ch, h.timestamp, buf)
         except Exception as e:
             sys.stderr.write("[raw] %s\n" % str(e)[:80])
@@ -229,6 +230,223 @@ class MiotCamera:
             pass
 
 
+class FrameHub:
+    """本机 Unix Socket 实时帧广播中心（0600 仅本机可访问）。
+
+    协议：
+      客户端 -> Hub: 文本行 "SUB <1|2>\\n"（1=主摄ch0，2=副摄ch1，支持随时切镜头）
+      Hub -> 客户端: 7字节头 struct(">BBBI", 0xAA, codec, ch, length) + length字节裸帧
+    """
+
+    def __init__(self, sock_path):
+        self.sock_path = sock_path
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._clients = {}       # cid -> {"ch": int, "q": Queue}
+        self._next_cid = 1
+        self._gop = {}           # ch -> {"bytes": int, "pkts": [bytes, ...]}
+        self._srv = None
+        self._thread = None
+
+    def start(self):
+        parent = os.path.dirname(os.path.abspath(self.sock_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            if os.path.exists(self.sock_path):
+                os.remove(self.sock_path)
+        except Exception:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        try:
+            os.chmod(self.sock_path, 0o600)
+        except Exception:
+            pass
+        srv.listen(16)
+        srv.settimeout(0.5)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+        sys.stderr.write("[hub] 帧广播中心已启动: %s\n" % self.sock_path)
+        sys.stderr.flush()
+
+    def stop(self):
+        self._stop.set()
+        if self._srv:
+            try:
+                self._srv.close()
+            except Exception:
+                pass
+            self._srv = None
+        with self._lock:
+            for c in list(self._clients.values()):
+                try:
+                    c["q"].put_nowait(None)
+                except Exception:
+                    pass
+            self._clients.clear()
+        try:
+            if os.path.exists(self.sock_path):
+                os.remove(self.sock_path)
+        except Exception:
+            pass
+
+    def _is_keyframe(self, codec, data, frame_type):
+        if frame_type == 1:
+            return True
+        if len(data) < 6:
+            return False
+        # 检查 Annex-B 起始码后的 NAL 类型（HEVC VPS=32/SPS=33/IDR=19,20；H264 SPS=7/IDR=5）
+        idx = 0
+        limit = min(len(data) - 5, 128)
+        while idx < limit:
+            if data[idx] == 0 and data[idx + 1] == 0:
+                if data[idx + 2] == 1:
+                    nal_b = data[idx + 3]
+                    idx += 3
+                elif data[idx + 2] == 0 and data[idx + 3] == 1:
+                    nal_b = data[idx + 4]
+                    idx += 4
+                else:
+                    idx += 1
+                    continue
+                if codec == 4:
+                    nt = nal_b & 0x1F
+                    if nt in (5, 7):
+                        return True
+                else:
+                    nt = (nal_b >> 1) & 0x3F
+                    if nt in (19, 20, 32, 33):
+                        return True
+            idx += 1
+        return False
+
+    def publish(self, codec, ch, data, frame_type=0):
+        if self._stop.is_set() or not data:
+            return
+        pkt = struct.pack(">BBBI", 0xAA, int(codec) & 0xFF, int(ch) & 0xFF, len(data)) + data
+        is_key = self._is_keyframe(codec, data, frame_type)
+        with self._lock:
+            g = self._gop.get(ch)
+            if g is None or is_key:
+                g = {"bytes": len(pkt), "pkts": [pkt]}
+                self._gop[ch] = g
+            else:
+                if len(g["pkts"]) < 90 and g["bytes"] + len(pkt) <= 3 * 1024 * 1024:
+                    g["pkts"].append(pkt)
+                    g["bytes"] += len(pkt)
+            targets = [c["q"] for c in self._clients.values() if c["ch"] == ch]
+        for q in targets:
+            try:
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                q.put_nowait(pkt)
+            except Exception:
+                pass
+
+    def _accept_loop(self):
+        while not self._stop.is_set() and self._srv is not None:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            t = threading.Thread(target=self._handle_client, args=(conn,), daemon=True)
+            t.start()
+
+    def _handle_client(self, conn):
+        cid = None
+        q = queue.Queue(maxsize=96)
+        stop_c = threading.Event()
+        try:
+            conn.settimeout(5.0)
+            f = conn.makefile("r", encoding="utf-8", errors="ignore")
+            first = f.readline()
+            if not first:
+                return
+            ch = self._parse_sub(first)
+            with self._lock:
+                cid = self._next_cid
+                self._next_cid += 1
+                self._clients[cid] = {"ch": ch, "q": q}
+                seed = list(self._gop.get(ch, {}).get("pkts", []))
+            for pkt in seed:
+                try:
+                    q.put_nowait(pkt)
+                except Exception:
+                    break
+
+            def cmd_reader():
+                try:
+                    conn.settimeout(None)
+                    while not self._stop.is_set() and not stop_c.is_set():
+                        line = f.readline()
+                        if not line:
+                            break
+                        new_ch = self._parse_sub(line)
+                        with self._lock:
+                            if cid in self._clients:
+                                self._clients[cid]["ch"] = new_ch
+                            new_seed = list(self._gop.get(new_ch, {}).get("pkts", []))
+                        # 清空旧通道积压并灌入新通道最新关键帧 GOP
+                        while not q.empty():
+                            try:
+                                q.get_nowait()
+                            except queue.Empty:
+                                break
+                        for pkt in new_seed:
+                            try:
+                                q.put_nowait(pkt)
+                            except Exception:
+                                break
+                except Exception:
+                    pass
+                finally:
+                    stop_c.set()
+                    try:
+                        q.put_nowait(None)
+                    except Exception:
+                        pass
+
+            rt = threading.Thread(target=cmd_reader, daemon=True)
+            rt.start()
+
+            while not self._stop.is_set() and not stop_c.is_set():
+                try:
+                    pkt = q.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+                if pkt is None:
+                    break
+                conn.sendall(pkt)
+        except Exception:
+            pass
+        finally:
+            stop_c.set()
+            if cid is not None:
+                with self._lock:
+                    self._clients.pop(cid, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parse_sub(line):
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            try:
+                return max(0, int(parts[1]) - 1)
+            except ValueError:
+                pass
+        return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib")
@@ -245,6 +463,7 @@ def main():
     ap.add_argument("--quality", default="1", help="逗号分隔的画质档位，官方默认 1(LOW)")
     ap.add_argument("--out", default="-", help="输出路径，- 表示 stdout")
     ap.add_argument("--out2", default="", help="双摄并发录制时第 2 镜头输出目录（可选）")
+    ap.add_argument("--hub-sock", default="", help="可选：开启本机 Unix Socket 帧广播路径，实现边看预览边录 0 中断")
     ap.add_argument("--segment", type=int, default=0,
                     help="按秒切分输出文件（>0 时生效，需配合 --out 目录）")
     ap.add_argument("--segment-format", default="mkv",
@@ -402,8 +621,21 @@ def main():
     record_all = (int(args.channel) == 0 and args.segment > 0)
     want = max(1, int(args.channel)) - 1   # 1 起 -> 0 起
 
+    hub = None
+    if args.hub_sock:
+        try:
+            hub = FrameHub(args.hub_sock)
+            hub.start()
+        except Exception as e:
+            sys.stderr.write("[hub] 启动帧广播失败（不影响录像）: %s\n" % e)
+            sys.stderr.flush()
+            hub = None
+
     def on_frame(codec, channel, ts, data):
         nonlocal n
+        # 无论单通道还是全通道录像，先把实时帧非阻塞广播给本机预览/抓拍订阅者
+        if hub is not None:
+            hub.publish(codec, channel, data, getattr(cam, "_last_frame_type", 0))
         # 非全通道模式只输出请求的镜头
         if not record_all and channel != want:
             return
@@ -449,6 +681,8 @@ def main():
             if args.segment <= 0 and time.time() - t0 >= 30:
                 break
     finally:
+        if hub is not None:
+            hub.stop()
         cam.stop()
         cam.free()
         if args.segment > 0:

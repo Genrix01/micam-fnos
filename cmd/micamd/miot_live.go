@@ -17,6 +17,7 @@ package main
 //   GET /api/miot/cameras                    官方通道可见的摄像头
 
 import (
+	"context"
 	"strings"
 	"encoding/json"
 	"fmt"
@@ -157,16 +158,52 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 		"--out", "-",
 	}
 
-	// 每设备串行化：摄像头同一时刻只接受一条 PPCS 连接。
-	//    若后台录像正在运行，主动让出连接，保证用户实时流优先秒开。
-	s.yieldCameraForLive(did)
+	hubSock, useHub := s.activeMiotHubSock(did)
+	if useHub {
+		args = append(args, "--hub-sock", hubSock)
+	}
 
-	ctx, cancel, finishStream := beginMiotStream(r.Context(), did, ch)
-	defer cancel()
-	defer func() {
-		finishStream()
-		go s.resumeRecordingIfNeeded(did)
-	}()
+	var (
+		ctx          context.Context
+		cancel       context.CancelFunc
+		finishStream func()
+	)
+	if useHub {
+		// 单连接广播 Hub 模式：
+		// 按 (did, channel) 维度去重（允许 ch1 主摄与 ch2 副摄同时各跑 1 条实现双摄同屏，
+		// 但同通道新请求进来立刻 cancel 旧进程，彻底杜绝切换画质/刷新导致的残留 ffmpeg 堆积！）
+		hubStreamKey := did + "#hub#" + ch
+		ctx, cancel = context.WithCancel(r.Context())
+		done := make(chan struct{})
+		miotStreamMu.Lock()
+		oldCancel := miotStreamCtx[hubStreamKey]
+		miotStreamCtx[hubStreamKey] = cancel
+		miotStreamWG[hubStreamKey] = done
+		miotStreamMu.Unlock()
+		if oldCancel != nil {
+			oldCancel()
+		}
+		defer func() {
+			cancel()
+			miotStreamMu.Lock()
+			if miotStreamWG[hubStreamKey] == done {
+				delete(miotStreamCtx, hubStreamKey)
+				delete(miotStreamWG, hubStreamKey)
+			}
+			miotStreamMu.Unlock()
+			close(done)
+		}()
+		finishStream = func() {}
+	} else {
+		// 直连模式（未开启录像）：摄像头同一时刻只接受一条 PPCS 连接，按串行化管理
+		s.yieldCameraForLive(did)
+		ctx, cancel, finishStream = beginMiotStream(r.Context(), did, ch)
+		defer cancel()
+		defer func() {
+			finishStream()
+			go s.resumeRecordingIfNeeded(did)
+		}()
+	}
 
 	cmd := exec.CommandContext(ctx, miot.PythonBin(), args...)
 	// 独立进程组：超时时能连 ffmpeg 子进程一起杀掉，不留孤儿。
@@ -182,7 +219,26 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err == nil {
-		registerMiotStreamStdin(did, ch, stdinPipe)
+		if useHub {
+			// 在 Hub 模式下仍允许前端调用 /api/miot/channel 无缝切换镜头
+			miotStreamMu.Lock()
+			miotActiveStreams[did] = &miotActiveStream{
+				did:     did,
+				channel: ch,
+				stdin:   stdinPipe,
+			}
+			miotStreamMu.Unlock()
+			defer func() {
+				miotStreamMu.Lock()
+				if cur, ok := miotActiveStreams[did]; ok && cur != nil && cur.stdin == stdinPipe {
+					delete(miotActiveStreams, did)
+				}
+				miotStreamMu.Unlock()
+				_ = stdinPipe.Close()
+			}()
+		} else {
+			registerMiotStreamStdin(did, ch, stdinPipe)
+		}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -270,6 +326,7 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 	startAt := time.Now()
 	skipN := 0 // 极速首帧优化：首帧一解码立即推送给前端，零丢弃等待
 
+	readLoop:
 	for {
 		n, rerr := stdout.Read(readBuf)
 		if n > 0 {
@@ -334,13 +391,16 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 					"Content-Type: image/jpeg\r\n" +
 					"Content-Length: " + strconv.Itoa(len(frame)) + "\r\n\r\n"
 				if _, werr := w.Write([]byte(head)); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				if _, werr := w.Write(frame); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				if _, werr := w.Write([]byte("\r\n")); werr != nil {
-					break
+					cancel()
+					break readLoop
 				}
 				sent++
 				sentBytes += len(frame)

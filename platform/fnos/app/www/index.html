@@ -9072,6 +9072,81 @@ body.has-web-fullscreen {
   box-shadow: 0 2px 8px color-mix(in oklab, var(--accent) 40%, transparent);
 }
 
+/* 双摄同屏响应式布局：横屏左右并排，窄屏(<860px)自动上下堆叠 */
+.dual-live-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  position: absolute;
+  inset: 0;
+}
+.dual-replay-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  position: relative;
+}
+.dual-replay-grid.is-dual {
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+.dual-pane {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: #0b0e14;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dual-pane img,
+.dual-pane video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+.dual-pane__tag {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 4;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(10, 14, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+.dual-replay-grid:not(.is-dual) .dual-pane--sub,
+.dual-replay-grid:not(.is-dual) .dual-pane__tag {
+  display: none;
+}
+#btnDualReplay.is-active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+@media (max-width: 860px) {
+  .dual-live-grid,
+  .dual-replay-grid.is-dual {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+}
+
 /* 左侧设备列表卡片优化 */
 .live-item__model {
   font-size: 11px;
@@ -18817,6 +18892,7 @@ function renderLive(c){
       +       '<div class="player__badges player__badges--right">'
       +         (dual
                   ? '<div class="live-lens-toggle" role="group" aria-label="镜头切换">'
+                    + '<button type="button" class="live-lens-btn' + (currentLens===0?' is-active':'') + '" data-lens="0">' + icon('grid',12) + '<span>双摄同屏</span></button>'
                     + '<button type="button" class="live-lens-btn' + (currentLens===1?' is-active':'') + '" data-lens="1">' + icon('camera',12) + '<span>主摄 (云台)</span></button>'
                     + '<button type="button" class="live-lens-btn' + (currentLens===2?' is-active':'') + '" data-lens="2">' + icon('eye',12) + '<span>副摄 (全景)</span></button>'
                     + '</div>'
@@ -18874,6 +18950,7 @@ function renderLive(c){
       +         (dual
                   ? '<label class="pbar-sel">' + icon('layers',14)
                     + '<select id="selLens">'
+                    + '<option value="0"' + (currentLens===0?' selected':'') + '>双摄同屏(主+副)</option>'
                     + '<option value="1"' + (currentLens===1?' selected':'') + '>主摄(镜头1)</option>'
                     + '<option value="2"' + (currentLens===2?' selected':'') + '>副摄(镜头2)</option>'
                     + '</select></label>'
@@ -18969,8 +19046,10 @@ function renderLive(c){
     }
 
     function switchLiveLens(lens){
-      lens = parseInt(lens, 10) || 1;
+      var parsed = parseInt(lens, 10);
+      lens = isNaN(parsed) ? 1 : parsed;
       if(lens === currentLens) return;
+      var prevLens = currentLens;
       currentLens = lens;
       if(selLensEl) selLensEl.value = String(currentLens);
       Array.prototype.forEach.call(document.querySelectorAll('[data-lens]'), function(x){
@@ -18982,6 +19061,14 @@ function renderLive(c){
       var ir = document.getElementById('iiRes');
       if(ir) ir.textContent = '—';
       lastLiveRes = '';
+
+      // 从双摄同屏切出或切入双摄同屏时，先干净停止旧流再重启对应模式
+      if(currentLens === 0 || prevLens === 0){
+        stopLive();
+        if(currentDid) startLive(currentDid);
+        refreshLiveInfoBurst();
+        return;
+      }
 
       var stream = document.getElementById('liveStreamImg');
       var pill = document.getElementById('liveConnecting');
@@ -19455,8 +19542,81 @@ function startLive(did){
     return;
   }
 
+  // 双摄机型默认启用双摄同屏（首次打开时自动切换，用户手动切单摄后保持选择）
+  if(dev && (dev.lenses || 1) >= 2 && window._dualLiveInitDid !== did){
+    window._dualLiveInitDid = did;
+    currentLens = 0;
+    var sl = document.getElementById('selLens');
+    if(sl) sl.value = '0';
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lens]'), function(x){
+      x.classList.toggle('is-active', parseInt(x.dataset.lens, 10) === 0);
+    });
+  }
+
+  if(dev && (dev.lenses || 1) >= 2 && currentLens === 0){
+    startLiveDual(did);
+    return;
+  }
+
   // 默认直接使用官方直连低延迟通道（完全免疫小米云端限流）
   startLiveMJPEG(did);
+}
+
+// 双摄同屏实时预览（主摄 ch1 + 副摄 ch2 同时消费 FrameHub，零中断录像，横屏左右并排 / 窄屏自动上下）
+function startLiveDual(did){
+  var box = $("#player");
+  var st = $("#liveState");
+  if(!box) return;
+  if(liveTimer){ clearTimeout(liveTimer); liveTimer = null; }
+  // 先清空旧连接
+  Array.prototype.forEach.call(box.querySelectorAll("img"), function(el){
+    try { el.src = ""; el.removeAttribute("src"); } catch(e){}
+  });
+
+  var w = (liveWidth === 0 ? 1280 : liveWidth);
+  var qv = (w >= 1280 ? 6 : 5);
+  var fps = 10;
+  var ts = Date.now();
+  var u1 = apiUrl("/api/miot/live?did=" + encodeURIComponent(did) + "&channel=1&w=" + w + "&fps=" + fps + "&qv=" + qv + "&_t=" + ts);
+  var u2 = apiUrl("/api/miot/live?did=" + encodeURIComponent(did) + "&channel=2&w=" + w + "&fps=" + fps + "&qv=" + qv + "&_t=" + ts);
+
+  box.innerHTML = ''
+    + '<div class="dual-live-grid">'
+    +   '<div class="dual-pane">'
+    +     '<img id="liveStreamImg" class="live-stream-img" alt="主摄画面" src="' + u1 + '">'
+    +     '<span class="dual-pane__tag">主摄 · 云台</span>'
+    +   '</div>'
+    +   '<div class="dual-pane">'
+    +     '<img id="liveStreamImg2" class="live-stream-img" alt="副摄画面" src="' + u2 + '">'
+    +     '<span class="dual-pane__tag">副摄 · 全景</span>'
+    +   '</div>'
+    + '</div>';
+
+  var img1 = document.getElementById('liveStreamImg');
+  var img2 = document.getElementById('liveStreamImg2');
+  function attachAutoRetry(el, ch){
+    if(!el) return;
+    var retries = 0;
+    el.onload = function(){
+      retries = 0;
+      if(st) st.textContent = "双摄同屏在线";
+      var lsQ = document.getElementById('lsQuality');
+      if(lsQ) lsQ.textContent = (w >= 1280 ? '高清 720p' : '流畅 360p') + ' · 双摄同屏';
+    };
+    el.onerror = function(){
+      if(!document.body.contains(el) || !el.getAttribute('src')) return;
+      retries++;
+      if(retries <= 6){
+        setTimeout(function(){
+          if(!document.body.contains(el) || currentLens !== 0) return;
+          el.src = apiUrl("/api/miot/live?did=" + encodeURIComponent(did) + "&channel=" + ch + "&w=" + w + "&fps=" + fps + "&qv=" + qv + "&_t=" + Date.now());
+        }, 1500);
+      }
+    };
+  }
+  attachAutoRetry(img1, 1);
+  attachAutoRetry(img2, 2);
+  if(st) st.textContent = "双摄同屏连接中…";
 }
 
 // HLS 播放（推荐：2K 流畅，CPU 低）
@@ -19881,8 +20041,9 @@ function stopLive(){
   if(liveTimer){ clearTimeout(liveTimer); liveTimer = null; }
   var box = $("#player");
   if(box){
-    var stream = box.querySelector("#liveStreamImg") || box.querySelector(".live-stream-img") || box.querySelector("img");
-    if(stream) stream.src = "";
+    Array.prototype.forEach.call(box.querySelectorAll("img"), function(el){
+      try { el.src = ""; el.removeAttribute("src"); } catch(e){}
+    });
     box.innerHTML = "<div class=\"player__ph\">"+icon("play",40)+"<span>已停止</span></div>";
   }
   var st = $("#liveState");
@@ -20153,6 +20314,7 @@ function doRenderRecordingsUI(c, cfg){
     +   '<div class="list-head__acts">'
     // 视觉分组：左边是「筛选」（选设备），右边是「管理类操作」
     +     '<select class="input ev-sel" id="recDev">' + devOpts + '</select>'
+    +     '<button class="btn' + (window._dualReplayOn !== false ? ' is-active' : '') + '" id="btnDualReplay" title="双摄同步回放：同时间段主摄与固定副摄同屏联动播放">' + icon('grid',14) + '双摄同步</button>'
     +     '<span class="acts-sep" aria-hidden="true"></span>'
     +     '<button class="btn" id="btnClean">' + icon('trash',14) + '清理过期</button>'
     +     '<button class="btn" id="btnExportMgr">' + icon('inbox',14) + '导出管理</button>'
@@ -20173,7 +20335,16 @@ function doRenderRecordingsUI(c, cfg){
     // 右：播放器 + 时间轴 + 文件列表
     +   '<div class="pb-main">'
     +     '<div class="player-wrap">'
-    +       '<video id="recVideo" playsinline></video>'
+    +       '<div class="dual-replay-grid" id="recDualGrid">'
+    +         '<div class="dual-pane dual-pane--main">'
+    +           '<video id="recVideo" playsinline></video>'
+    +           '<span class="dual-pane__tag" id="recMainTag">主摄 · 云台</span>'
+    +         '</div>'
+    +         '<div class="dual-pane dual-pane--sub">'
+    +           '<video id="recVideoSub" muted playsinline></video>'
+    +           '<span class="dual-pane__tag" id="recSubTag">副摄 · 全景</span>'
+    +         '</div>'
+    +       '</div>'
     +       '<div class="player__loading" id="recLoading" style="display:none;">'
     +         '<div class="player__spinner"></div>'
     +         '<div class="player__loading-text" id="recLoadingText">正在缓冲录像…</div>'
@@ -20229,6 +20400,24 @@ function doRenderRecordingsUI(c, cfg){
   paintFiles(c);
   paintTimeline24(c);
   bindReplay(c);
+
+  // 双摄同步回放开关
+  if(typeof window._dualReplayOn === 'undefined') window._dualReplayOn = true;
+  var btnDR = document.getElementById('btnDualReplay');
+  if(btnDR){
+    btnDR.classList.toggle('is-active', !!window._dualReplayOn);
+    btnDR.onclick = function(){
+      window._dualReplayOn = !window._dualReplayOn;
+      btnDR.classList.toggle('is-active', !!window._dualReplayOn);
+      if(!window._dualReplayOn){
+        clearDualReplaySub();
+      } else if(recState.file){
+        var curF = findRecFileObj(recState.file);
+        var mainV = document.getElementById('recVideo');
+        if(curF) syncDualReplayPeer(curF, mainV ? (mainV.currentTime || 0) : 0);
+      }
+    };
+  }
 
   // 自动播放
   if(recState.file){
@@ -20886,6 +21075,133 @@ function updateRecBadge(f){
   }
 }
 
+// ---- 双摄同步回放辅助 ----
+function parseRecStampSec(name){
+  if(!name || name.length < 15) return -1;
+  var m = String(name).match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/);
+  if(!m) return -1;
+  return new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000;
+}
+
+function clearDualReplaySub(){
+  var grid = document.getElementById('recDualGrid');
+  var sub = document.getElementById('recVideoSub');
+  if(grid) grid.classList.remove('is-dual');
+  if(sub){
+    try { sub.pause(); sub.removeAttribute('src'); sub.load(); } catch(e){}
+    sub.dataset.peerKey = '';
+  }
+}
+
+function bindDualReplaySync(mainV, subV){
+  if(!mainV || !subV || mainV.__dualSyncBound) return;
+  mainV.__dualSyncBound = true;
+  mainV.addEventListener('play', function(){
+    var s = document.getElementById('recVideoSub');
+    if(s && s.src && window._dualReplayOn !== false){
+      s.playbackRate = mainV.playbackRate || 1;
+      s.play().catch(function(){});
+    }
+  });
+  mainV.addEventListener('pause', function(){
+    var s = document.getElementById('recVideoSub');
+    if(s && s.src){ try { s.pause(); } catch(e){} }
+  });
+  mainV.addEventListener('ratechange', function(){
+    var s = document.getElementById('recVideoSub');
+    if(s && s.src){ try { s.playbackRate = mainV.playbackRate || 1; } catch(e){} }
+  });
+  mainV.addEventListener('seeked', function(){
+    var s = document.getElementById('recVideoSub');
+    if(s && s.src && window._dualReplayOn !== false && s.readyState >= 1){
+      try {
+        if(Math.abs((s.currentTime || 0) - (mainV.currentTime || 0)) > 1.2){
+          s.currentTime = Math.min(mainV.currentTime || 0, Math.max(0, (s.duration || 99999) - 0.2));
+        }
+      } catch(e){}
+    }
+  });
+}
+
+function syncDualReplayPeer(f, seekSec){
+  var grid = document.getElementById('recDualGrid');
+  var mainV = document.getElementById('recVideo');
+  var subV = document.getElementById('recVideoSub');
+  var mainTag = document.getElementById('recMainTag');
+  var subTag = document.getElementById('recSubTag');
+  if(!grid || !mainV || !subV) return;
+  bindDualReplaySync(mainV, subV);
+
+  if(window._dualReplayOn === false || !f){
+    clearDualReplaySub();
+    return;
+  }
+
+  var dev = f.dev || recState.activeDev || recState.dev || '';
+  if(!dev){ clearDualReplaySub(); return; }
+  var isSub = /_副摄$/.test(dev);
+  var peerDev = isSub ? dev.replace(/_副摄$/, '') : (dev + '_副摄');
+  var tsA = parseRecStampSec(f.name);
+  if(tsA < 0){ clearDualReplaySub(); return; }
+
+  function pickBestPeer(pool){
+    var best = null, bestDiff = 25;
+    (pool || []).forEach(function(x){
+      if(!x || x.dev !== peerDev) return;
+      if(f.date && x.date && x.date !== f.date) return;
+      var tsB = parseRecStampSec(x.name);
+      if(tsB < 0) return;
+      var diff = Math.abs(tsB - tsA);
+      if(diff <= bestDiff){
+        bestDiff = diff;
+        best = x;
+      }
+    });
+    return best;
+  }
+
+  function applyPeer(peer){
+    if(!peer || window._dualReplayOn === false){
+      clearDualReplaySub();
+      return;
+    }
+    if(mainTag) mainTag.textContent = isSub ? '副摄 · 全景' : '主摄 · 云台';
+    if(subTag) subTag.textContent = isSub ? '主摄 · 云台' : '副摄 · 全景';
+    grid.classList.add('is-dual');
+
+    var pUrl = peer.url || ('/api/recordings/play?name=' + encodeURIComponent(peerDev) + '&date=' + encodeURIComponent(peer.date || f.date || '') + '&file=' + encodeURIComponent(peer.name));
+    if(typeof seekSec === 'number' && isFinite(seekSec) && seekSec > 0){
+      pUrl += '&t=' + encodeURIComponent(seekSec.toFixed(1));
+    }
+    var fullUrl = apiUrl(pUrl);
+    var pKey = peerDev + '/' + (peer.date || '') + '/' + peer.name + '@' + (seekSec || 0);
+    if(subV.dataset.peerKey === pKey && subV.src){
+      subV.play().catch(function(){});
+      return;
+    }
+    subV.dataset.peerKey = pKey;
+    subV.src = fullUrl;
+    subV.playbackRate = mainV.playbackRate || 1;
+    subV.load();
+    subV.play().catch(function(){});
+  }
+
+  var peer = pickBestPeer(recState.files || []);
+  if(peer){
+    applyPeer(peer);
+    return;
+  }
+  // 若当前筛选了单设备，自动查询配对镜头同日文件
+  var qDate = f.date ? ('&date=' + encodeURIComponent(f.date)) : '';
+  api('/api/recordings/list?name=' + encodeURIComponent(peerDev) + qDate).then(function(res){
+    var arr = (res && res.files) || [];
+    arr.forEach(function(x){ if(!x.dev) x.dev = peerDev; if(!x.date && f.date) x.date = f.date; });
+    applyPeer(pickBestPeer(arr));
+  }).catch(function(){
+    clearDualReplaySub();
+  });
+}
+
 // playRecFile 播放指定录像（瞬时秒开 + 绝对防止多摄像机/日期串段）
 function playRecFile(target, seekSec){
   var v = document.getElementById('recVideo');
@@ -20909,6 +21225,7 @@ function playRecFile(target, seekSec){
   window._currentStreamOffset = (doSeek && seekSec > 0 ? seekSec : 0);
 
   updateRecBadge(f);
+  try { syncDualReplayPeer(f, doSeek ? seekSec : 0); } catch(e){}
 
   var playUrl = f.url;
   if(doSeek && seekSec > 0){
@@ -25256,7 +25573,7 @@ function paintSetMain(){
           row('静止延录缓冲时长', '画面恢复静止后，继续录制多少秒才停止封包，确保记录动作完整闭环。',
               sel('recPostRoll', [['10','10 秒'],['20','20 秒'],['30','30 秒（推荐）'],['60','60 秒']], '' + curPostRoll)),
           row('单个录像分片时长', '连续录像时每个 MKV 视频文件的切割周期。',
-              sel('recSeg', [['60','1 分钟（60秒）'],['180','3 分钟（180秒）'],['300','5 分钟（300秒，推荐）'],['600','10 分钟（600秒）'],['900','15 分钟（900秒）']], '' + curSeg)),
+              sel('recSeg', [['60','1 分钟（60秒）'],['180','3 分钟（180秒）'],['300','5 分钟（300秒）'],['600','10 分钟（600秒）'],['900','15 分钟（900秒）'],['1800','30 分钟（1800秒）'],['3600','60 分钟（3600秒，1小时一段）']], '' + curSeg)),
         ])
 
       + section('存储容量上限与配额', 'Storage Quota & Limit', [

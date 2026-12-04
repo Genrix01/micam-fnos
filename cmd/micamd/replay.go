@@ -851,12 +851,22 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 跨录像池自动定位缓存
-	dst := s.findCachePath(enc, name, date, file, src)
-	if nocache {
+	srcExt := strings.ToLower(filepath.Ext(src))
+	isRawElem := srcExt == ".265" || srcExt == ".264"
+	rawFmt := ""
+	if srcExt == ".265" {
+		rawFmt = "hevc"
+	} else if srcExt == ".264" {
+		rawFmt = "h264"
+	}
+	actualFile := filepath.Base(src)
+
+	// 跨录像池自动定位缓存（正在写入的裸流 .265/.264 不命中也不写磁盘缓存）
+	dst := s.findCachePath(enc, name, date, actualFile, src)
+	if nocache && !isRawElem {
 		_ = os.Remove(dst)
 	}
-	if !nocache && cacheValid(dst, src) {
+	if !nocache && !isRawElem && cacheValid(dst, src) {
 		logf("[replay] 缓存命中 %s", filepath.Base(dst))
 		_ = os.Chtimes(dst, time.Now(), time.Now())
 		w.Header().Set("Content-Type", "video/mp4")
@@ -873,13 +883,16 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "-hwaccel", "qsv", "-hwaccel_output_format", "qsv")
 	}
 	args = append(args,
-		"-threads", "0",
+		"-threads", "2",
 		"-fflags", "+genpts",
 		"-avoid_negative_ts", "make_zero",
 	)
-	if start > 0 {
-		// -ss 放在 -i 前面 -> 快速定位到关键帧
+	if start > 0 && !isRawElem {
+		// -ss 放在 -i 前面 -> 快速定位到关键帧（裸流无索引跳过 -ss）
 		args = append(args, "-ss", fmt.Sprintf("%.2f", start))
+	}
+	if rawFmt != "" {
+		args = append(args, "-f", rawFmt)
 	}
 	args = append(args, "-i", src)
 	args = append(args, encArgs...)
@@ -902,9 +915,17 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 	activeLiveStreams++
 	livePlayMu.Unlock()
 
+	allowBgCache := !isRawElem
+	if allowBgCache {
+		if fi, err := os.Stat(src); err == nil && fi.Size() > 100*1024*1024 {
+			// 大分片（如 30/60 分钟 >100MB）直接走按时间偏移流式播放，避免后台全量软编把低功耗 CPU 吃满
+			allowBgCache = false
+		}
+	}
+
 	// 触发目标文件静态缓存生成（最高优先级），为后续秒开与拖动无缝升格
-	if !cacheValid(dst, src) {
-		go s.buildCache(src, dst, encArgs, enc, file, true)
+	if allowBgCache && !cacheValid(dst, src) {
+		go s.buildCache(src, dst, encArgs, enc, actualFile, true)
 	}
 
 	cacheJobMu.Lock()
@@ -924,13 +945,13 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 		stillStreaming := activeLiveStreams > 0
 		livePlayMu.Unlock()
 
-		if !stillStreaming && !cacheValid(dst, src) {
+		if allowBgCache && !stillStreaming && !cacheValid(dst, src) {
 			time.AfterFunc(2*time.Second, func() {
 				livePlayMu.Lock()
 				active := activeLiveStreams > 0
 				livePlayMu.Unlock()
 				if !active && !cacheValid(dst, src) {
-					go s.buildCache(src, dst, encArgs, enc, file, false)
+					go s.buildCache(src, dst, encArgs, enc, actualFile, false)
 				}
 			})
 		}
@@ -941,9 +962,12 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(enc, "_qsv") {
 			cmdArgs = append(cmdArgs, "-hwaccel", "qsv", "-hwaccel_output_format", "qsv")
 		}
-		cmdArgs = append(cmdArgs, "-threads", "0", "-fflags", "+genpts", "-avoid_negative_ts", "make_zero")
-		if seekSec > 0 {
+		cmdArgs = append(cmdArgs, "-threads", "2", "-fflags", "+genpts", "-avoid_negative_ts", "make_zero")
+		if seekSec > 0 && !isRawElem {
 			cmdArgs = append(cmdArgs, "-ss", fmt.Sprintf("%.2f", seekSec))
+		}
+		if rawFmt != "" {
+			cmdArgs = append(cmdArgs, "-f", rawFmt)
 		}
 		cmdArgs = append(cmdArgs, "-i", src)
 		cmdArgs = append(cmdArgs, encArgs...)
@@ -1165,7 +1189,7 @@ func (s *Server) buildCache(src, dst string, encArgs []string, enc, label string
 	args = append(args,
 		"-fflags", "+genpts",
 		"-avoid_negative_ts", "make_zero",
-		"-threads", "0",
+		"-threads", "2",
 		"-y", "-i", src,
 	)
 	args = append(args, encArgs...)
@@ -1188,7 +1212,7 @@ func (s *Server) buildCache(src, dst string, encArgs []string, enc, label string
 				"-hide_banner", "-loglevel", "error",
 				"-fflags", "+genpts",
 				"-avoid_negative_ts", "make_zero",
-				"-threads", "0",
+				"-threads", "2",
 				"-y", "-i", src,
 			}
 			softCmdArgs = append(softCmdArgs, softArgs...)
@@ -1377,58 +1401,67 @@ func (s *Server) removeRecordingArtifacts(src, devName, fileName string) int64 {
 	return freed
 }
 
-// findRecFile 定位录像文件（支持不传 date）。
+// findRecFile 定位录像文件（支持不传 date；对 .265/.264 自动优先回退匹配已转封装的 .mkv/.mp4）。
 func (s *Server) findRecFile(name, date, file string) (string, error) {
 	if file == "" {
 		return "", fmt.Errorf("缺少 file")
 	}
 	ext := strings.ToLower(filepath.Ext(file))
-	if ext != ".mkv" && ext != ".mp4" {
-		return "", fmt.Errorf("只支持 mkv/mp4")
+	if ext != ".mkv" && ext != ".mp4" && ext != ".265" && ext != ".264" {
+		return "", fmt.Errorf("只支持 mkv/mp4/265/264")
+	}
+
+	// 候选文件名：若请求的是 .265/.264（如历史事件或刚完成转封装的分片），优先查找同名 .mkv/.mp4，再回退原文件
+	cands := []string{file}
+	if ext == ".265" || ext == ".264" {
+		stem := strings.TrimSuffix(file, filepath.Ext(file))
+		cands = []string{stem + ".mkv", stem + ".mp4", file}
 	}
 
 	roots := s.recRoots()
-	for _, root := range roots {
-		if name != "" {
-			if date != "" {
-				pth := filepath.Join(root, name, date, file)
-				if _, err := os.Stat(pth); err == nil {
-					return pth, nil
-				}
-			}
-			// 遍历该设备所有日期
-			base := filepath.Join(root, name)
-			entries, _ := os.ReadDir(base)
-			for _, e := range entries {
-				if !e.IsDir() {
-					continue
-				}
-				pth := filepath.Join(base, e.Name(), file)
-				if _, err := os.Stat(pth); err == nil {
-					return pth, nil
-				}
-			}
-		} else {
-			devEntries, _ := os.ReadDir(root)
-			for _, de := range devEntries {
-				if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
-					continue
-				}
-				devName := de.Name()
+	for _, cand := range cands {
+		for _, root := range roots {
+			if name != "" {
 				if date != "" {
-					pth := filepath.Join(root, devName, date, file)
+					pth := filepath.Join(root, name, date, cand)
 					if _, err := os.Stat(pth); err == nil {
 						return pth, nil
 					}
 				}
-				entries, _ := os.ReadDir(filepath.Join(root, devName))
+				// 遍历该设备所有日期
+				base := filepath.Join(root, name)
+				entries, _ := os.ReadDir(base)
 				for _, e := range entries {
 					if !e.IsDir() {
 						continue
 					}
-					pth := filepath.Join(root, devName, e.Name(), file)
+					pth := filepath.Join(base, e.Name(), cand)
 					if _, err := os.Stat(pth); err == nil {
 						return pth, nil
+					}
+				}
+			} else {
+				devEntries, _ := os.ReadDir(root)
+				for _, de := range devEntries {
+					if !de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+						continue
+					}
+					devName := de.Name()
+					if date != "" {
+						pth := filepath.Join(root, devName, date, cand)
+						if _, err := os.Stat(pth); err == nil {
+							return pth, nil
+						}
+					}
+					entries, _ := os.ReadDir(filepath.Join(root, devName))
+					for _, e := range entries {
+						if !e.IsDir() {
+							continue
+						}
+						pth := filepath.Join(root, devName, e.Name(), cand)
+						if _, err := os.Stat(pth); err == nil {
+							return pth, nil
+						}
 					}
 				}
 			}
@@ -1456,7 +1489,7 @@ func (s *Server) handleRecThumb(w http.ResponseWriter, r *http.Request) {
 		thumbDir = filepath.Join(s.recRoot(), ".thumbs", name)
 	}
 	_ = os.MkdirAll(thumbDir, 0o755)
-	dst := filepath.Join(thumbDir, file+".jpg")
+	dst := filepath.Join(thumbDir, filepath.Base(src)+".jpg")
 
 	// 缓存命中（比源文件新）
 	if di, err := os.Stat(dst); err == nil {
@@ -1466,15 +1499,23 @@ func (s *Server) handleRecThumb(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 取第 1 秒的帧（避开开头黑屏）
-	cmd := exec.Command(s.ffmpegPath(),
-		"-hide_banner", "-loglevel", "error",
-		"-ss", "1", "-i", src,
+	// 取第 1 秒的帧（避开开头黑屏；裸流 .265/.264 指定输入格式且直接抽首帧）
+	srcExt := strings.ToLower(filepath.Ext(src))
+	thumbArgs := []string{"-hide_banner", "-loglevel", "error", "-threads", "1"}
+	if srcExt == ".265" {
+		thumbArgs = append(thumbArgs, "-f", "hevc", "-i", src)
+	} else if srcExt == ".264" {
+		thumbArgs = append(thumbArgs, "-f", "h264", "-i", src)
+	} else {
+		thumbArgs = append(thumbArgs, "-ss", "1", "-i", src)
+	}
+	thumbArgs = append(thumbArgs,
 		"-frames:v", "1",
 		"-vf", "scale=320:-2",
 		"-f", "image2", "-c:v", "mjpeg",
 		"-y", dst,
 	)
+	cmd := exec.Command(s.ffmpegPath(), thumbArgs...)
 	if err := cmd.Run(); err != nil {
 		writeErr(w, 500, "生成缩略图失败")
 		return
@@ -1648,6 +1689,7 @@ func (s *Server) handleRecConfig(w http.ResponseWriter, r *http.Request) {
 
 		oldMode := s.cfg.RecordMode
 		oldEnabled := s.cfg.RecordEnabled
+		oldSegSec := int(s.rec.GetConfig().Segment.Seconds())
 
 		if err := s.cfg.SetRecordPolicy(req.Enabled, req.Mode, req.SegmentSec, req.KeepDays, req.MaxStorageGB, req.MinFreeGB, req.PostRollSec, req.CacheGB, req.AutoClean, req.LowSpaceMode, req.MotionSensitivity); err != nil {
 			writeErr(w, 500, "保存失败: "+err.Error())
@@ -1674,9 +1716,10 @@ func (s *Server) handleRecConfig(w http.ResponseWriter, r *http.Request) {
 			s.setPausedForLowSpace(false)
 		}
 
-		// 模式响应变更
+		// 模式或分片时长响应变更
 		newMode := s.cfg.RecordMode
 		newEnabled := s.cfg.RecordEnabled
+		newSegSec := int(cur.Segment.Seconds())
 		if newMode != oldMode || newEnabled != oldEnabled {
 			logf("[rec] 录像模式切换: %s (enabled=%v) -> %s (enabled=%v)", oldMode, oldEnabled, newMode, newEnabled)
 			if !newEnabled || newMode == "off" {
@@ -1686,6 +1729,10 @@ func (s *Server) handleRecConfig(w http.ResponseWriter, r *http.Request) {
 			} else if newMode == "motion" || newMode == "ai_event" {
 				s.stopAllRecordings()
 			}
+		} else if newSegSec != oldSegSec && newEnabled && (newMode == "" || newMode == "always") {
+			logf("[rec] 分片时长变更: %ds -> %ds，平滑重启录像以应用新分片周期", oldSegSec, newSegSec)
+			s.stopAllRecordings()
+			s.startAllRecordings()
 		}
 
 		go s.checkStorageOnce()

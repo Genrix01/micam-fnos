@@ -15,6 +15,7 @@
   <a href="https://www.fnnas.com"><img src="https://img.shields.io/badge/fnOS-1.2+-green.svg" alt="fnOS Support"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Legal-Disclaimer-orange.svg" alt="Legal Disclaimer"></a>
   <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0"></a>
+  <a href="README.en.md"><img src="https://img.shields.io/badge/Lang-English-lightgrey.svg" alt="English Documentation"></a>
 </p>
 
 ---

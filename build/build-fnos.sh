@@ -26,8 +26,12 @@ echo "==> 清理与准备"
 rm -rf "$STAGE"
 mkdir -p "$STAGE" "$DIST"
 
-echo "==> 编译最新前端（组装单一静态文件 index.html）"
-node "$ROOT/build/assemble-web.js"
+if [ "${ASSEMBLE_WEB:-0}" = "1" ] && command -v node >/dev/null 2>&1; then
+  echo "==> 重新组装前端（ASSEMBLE_WEB=1）"
+  node "$ROOT/build/assemble-web.js"
+else
+  echo "==> 使用仓库内已维护的前端静态文件 platform/fnos/app/www/index.html"
+fi
 
 echo "==> 交叉编译后端（linux/$TARGET_ARCH）版本 $VERSION"
 APP_DIR="$STAGE/app_root"

@@ -98,7 +98,12 @@ start_process() {
     mkdir -p "${TRIM_PKGVAR}"
     rm -f "${SOCKET_FILE}"
 
-    # 同时监听：Unix socket（飞牛网关）+ TCP（局域网客户端）
+    # 同步升级后的新版前端页面，避免覆盖安装 .fpk 后仍读取旧缓存前端
+    if [ -f "${TRIM_APPDEST}/www/index.html" ] && [ -d "${TRIM_PKGVAR}/web" ]; then
+        cp -f "${TRIM_APPDEST}/www/index.html" "${TRIM_PKGVAR}/web/index.html" 2>/dev/null || true
+    fi
+
+    # 同时监听：Unix socket（飞牛网关）+ 仅本机回环 TCP（安全加固）
     #
     # 关键：用 --daemon 让程序自己 daemon 化。
     # shell 的 nohup/setsid 在 systemd/sudo 环境下不可靠
@@ -106,7 +111,7 @@ start_process() {
     "${APP_BIN}" \
         --daemon \
         --socket "${SOCKET_FILE}" \
-        --http ":8900" \
+        --http "127.0.0.1:8900" \
         --config "${CONFIG_FILE}" \
         --data "${TRIM_PKGVAR}" \
         --ffmpeg "/usr/bin/ffmpeg" \

@@ -1,5 +1,8 @@
 #!/bin/bash
 
 ### This script is called after the user upgrades the application.
+if [ -f "${TRIM_APPDEST}/www/index.html" ] && [ -d "${TRIM_PKGVAR}/web" ]; then
+    cp -f "${TRIM_APPDEST}/www/index.html" "${TRIM_PKGVAR}/web/index.html" 2>/dev/null || true
+fi
 
 exit 0

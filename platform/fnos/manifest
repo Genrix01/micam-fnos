@@ -1,5 +1,5 @@
 appname               = micam
-version               = 1.0.0
+version               = 1.0.1
 display_name          = MiCam (fnOS 定制优化版)
 desc                  = 基于开源社区版深度优化的飞牛 NAS 智能家居摄像头本地监控套件。支持单连接 FrameHub 零断录、双摄同屏预览与同步回放、60分钟长分片、Direct Stream 播放端硬解与 Intel 核显加速、本地安全加固。
 platform              = x86

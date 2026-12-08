@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -175,14 +176,24 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 			return
 		}
 
-		// 每次重启前重新解析一次设备最新局域网 IP，避免摄像头重启或 DHCP 换 IP 后一直使用失效 IP 导致录像永久中断
+		// 每次重启前重新解析一次设备最新局域网 IP；若是异常重连（restarts > 0），跳过 60s 缓存强制刷新，防止 DHCP 换 IP 后撞墙
 		liveIP := ip
-		for _, d := range s.allCameras() {
-			if d.Did == j.did {
-				if curIP, _ := s.resolveDeviceIP(d); curIP != "" {
-					liveIP = curIP
+		j.mu.Lock()
+		curRestarts := j.restarts
+		j.mu.Unlock()
+		if curRestarts > 0 {
+			if freshIP := s.forceRefreshDeviceIP(j.did); freshIP != "" {
+				liveIP = freshIP
+			}
+		}
+		if liveIP == ip {
+			for _, d := range s.allCameras() {
+				if d.Did == j.did {
+					if curIP, _ := s.resolveDeviceIP(d); curIP != "" {
+						liveIP = curIP
+					}
+					break
 				}
-				break
 			}
 		}
 
@@ -207,6 +218,7 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 		}
 		hubSock := s.miotHubSockPath(j.did)
 		_ = os.MkdirAll(filepath.Dir(hubSock), 0o700)
+		_ = os.Remove(hubSock)
 		cmdArgs := []string{
 			sidecar,
 			"--lib", libPath,
@@ -224,9 +236,13 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 		}
 		cmdArgs = append(cmdArgs, extraArgs...)
 		cmd := exec.CommandContext(ctx, miot.PythonBin(), cmdArgs...)
+		cmd.Env = withFastDNSEnv()
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
-			return cmd.Process.Signal(syscall.SIGTERM)
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			}
+			return nil
 		}
 		cmd.WaitDelay = 15 * time.Second
 		stderr, _ := cmd.StderrPipe()
@@ -239,12 +255,32 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 			continue
 		}
 
+		var lastFrameUnix atomic.Int64
+		var disconnectedAtUnix atomic.Int64
+		var authErrFlag atomic.Int32
+		var gotAnyFrame atomic.Bool
+		waitDone := make(chan struct{})
+
 		go func() {
 			buf := make([]byte, 2048)
 			for {
 				n, e := stderr.Read(buf)
 				if n > 0 {
-					logf("[rec-miot] %s", trimNL(string(buf[:n])))
+					chunk := trimNL(string(buf[:n]))
+					logf("[rec-miot] %s", chunk)
+					if strings.Contains(chunk, "[frame] #") {
+						lastFrameUnix.Store(time.Now().Unix())
+						gotAnyFrame.Store(true)
+						disconnectedAtUnix.Store(0)
+					}
+					if strings.Contains(chunk, "[status] 1") && time.Since(startAt) >= 5*time.Second {
+						disconnectedAtUnix.CompareAndSwap(0, time.Now().Unix())
+					}
+					low := strings.ToLower(chunk)
+					if strings.Contains(low, "401") || strings.Contains(low, "invalid_token") ||
+						strings.Contains(low, "token expired") || strings.Contains(low, "unauthorized") {
+						authErrFlag.Store(1)
+					}
 				}
 				if e != nil {
 					return
@@ -252,7 +288,48 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 			}
 		}()
 
+		// Go 侧外部双保险看门狗：防 Python/C 层彻底死锁假活
+		go func() {
+			tk := time.NewTicker(3 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-waitDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					nowU := time.Now().Unix()
+					if discAt := disconnectedAtUnix.Load(); discAt > 0 && nowU-discAt >= 12 {
+						logf("[rec-watchdog] sidecar 断线超过 12s 未自行退出 did=%s，强制清理并重连", j.did)
+						_ = os.Remove(hubSock)
+						if cmd.Process != nil && cmd.Process.Pid > 0 {
+							_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+						}
+						return
+					}
+					if time.Since(startAt) >= 90*time.Second {
+						lf := lastFrameUnix.Load()
+						base := lf
+						if base == 0 {
+							base = startAt.Unix()
+						}
+						if nowU-base >= 65 {
+							logf("[rec-watchdog] sidecar 连续 %ds 无视频帧（假活）did=%s，强制清理并重连", nowU-base, j.did)
+							_ = os.Remove(hubSock)
+							if cmd.Process != nil && cmd.Process.Pid > 0 {
+								_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+							}
+							return
+						}
+					}
+				}
+			}
+		}()
+
 		_ = cmd.Wait()
+		close(waitDone)
+		_ = os.Remove(hubSock)
 		s.forceAutoRemux(j.dir)
 		if curDir2 != "" {
 			s.forceAutoRemux(curDir2)
@@ -265,11 +342,11 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 		}
 
 		ran := time.Since(startAt)
-		if ran < 5*time.Second {
-			// 秒退：可能凭据/网络有问题，退避
+		if gotAnyFrame.Load() && ran > 30*time.Second {
+			backoff = 2 * time.Second // 真正录到了画面且跑得够久，重置退避
+		} else {
+			// 未出帧或秒退：可能网络/凭据异常，指数退避避免刷爆日志
 			backoff = minDur(backoff*2, maxBackoff)
-		} else if ran > 30*time.Second {
-			backoff = 2 * time.Second // 跑得够久，说明连接正常，重置
 		}
 
 		j.mu.Lock()
@@ -277,8 +354,13 @@ func (j *miotRecJob) run(ctx context.Context, s *Server, libPath, sidecar, model
 		n := j.restarts
 		j.mu.Unlock()
 
-		logf("[rec] sidecar 退出 did=%s（跑了 %.0f 秒，第 %d 次重启，%.0f 秒后）",
-			j.did, ran.Seconds(), n, backoff.Seconds())
+		// 出现认证报错或连续多次失败时，主动触发一次 OAuth 令牌续签检查
+		if authErrFlag.Load() == 1 || (!gotAnyFrame.Load() && n%5 == 0) {
+			go s.forceMiotRefresh()
+		}
+
+		logf("[rec] sidecar 退出 did=%s（跑了 %.0f 秒，出帧=%v，第 %d 次重启，%.0f 秒后）",
+			j.did, ran.Seconds(), gotAnyFrame.Load(), n, backoff.Seconds())
 
 		if !j.sleep(ctx, backoff) {
 			return
@@ -360,6 +442,18 @@ func (s *Server) resumeRecordingIfNeeded(did string) {
 			_ = s.startRecording(dev)
 		}
 	}
+}
+
+// withFastDNSEnv 为调用 C 闭源库 libcurl 的 sidecar 注入 glibc DNS 快速退避参数，
+// 缓解部分家用路由器丢弃 IPv6 AAAA 查询导致 20s 阻塞超过 libcurl 3s 超时的问题。
+func withFastDNSEnv() []string {
+	base := os.Environ()
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "RES_OPTIONS=") {
+			return base
+		}
+	}
+	return append(base, "RES_OPTIONS=timeout:1 attempts:1 single-request-reopen")
 }
 
 func minDur(a, b time.Duration) time.Duration {

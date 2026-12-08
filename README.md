@@ -1,4 +1,4 @@
-# MiCam fnOS 定制优化版（v1.0.0）
+# MiCam fnOS 定制优化版（v1.0.1）
 
 <p align="center">
   <img src="platform/fnos/app/ui/images/icon_256.png" width="108" height="108" alt="MiCam Logo" />
@@ -14,7 +14,7 @@
   <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.21+-00ADD8.svg" alt="Go 1.21+"></a>
   <a href="https://www.fnnas.com"><img src="https://img.shields.io/badge/fnOS-1.2+-green.svg" alt="fnOS Support"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Legal-Disclaimer-orange.svg" alt="Legal Disclaimer"></a>
-  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.0.1-brightgreen.svg" alt="Release v1.0.1"></a>
   <a href="README.en.md"><img src="https://img.shields.io/badge/Lang-English-lightgrey.svg" alt="English Documentation"></a>
 </p>
 
@@ -81,7 +81,7 @@ flowchart TD
 ## 🚀 安装、迁移与升级指南
 
 ### 方式一：飞牛应用中心安装 `.fpk`（推荐）
-1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新的 `micam_1.0.0_amd64.fpk`（可对照 `SHA256SUMS.txt` 校验完整性）。
+1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新的 `micam_1.0.1_amd64.fpk`（可对照 `SHA256SUMS.txt` 校验完整性）。
 2. 打开飞牛 NAS 桌面 → **应用中心** → 点击右上角 **手动安装** → 上传 `.fpk` 完成安装或覆盖升级。
 
 > [!TIP]
@@ -160,10 +160,16 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 ---
 
+> [!TIP]
+> **断网自动重连与 DNS 避坑建议**：部分家用路由器会丢弃 IPv6 (`AAAA`) DNS 查询导致闭源流媒体库内部 3 秒请求超时（日志报 `curl_easy_perform failed, 28`）。本版已内置双层断流看门狗与 glibc DNS 快速退避参数，同时强烈建议在飞牛 **系统设置 → 网络设置 → DNS 设置** 开启手动 DNS，填写 **`223.5.5.5`**（备用 **`119.29.29.29`**），可彻底杜绝断网后解析超时。
+
+---
+
 ## 📋 版本演进
 
 | 版本 | 说明 |
 | :--- | :--- |
+| **v1.0.1** | 修复监控断网后 sidecar 假活不自动重连问题：新增 Python/Go 双层断流与 `[status] 1` 看门狗、5 秒 C 库释放防死锁、断线必清残留 `hub.sock`、重连强制刷新最新局域网 IP、OAuth 异常自动续签，并注入 glibc DNS 快速退避参数缓解家用路由器 AAAA 超时。 |
 | **v1.0.0** | 首个完整实测稳定里程碑（基于上游 `AmigaMeow/micam v0.41.42` 分叉重构）：集成单连接 FrameHub 零断录、双摄同屏预览与同步回放、60 分钟长分片、录制中 `.265` / 事件直放、Jellyfin 式 Direct Stream + Intel QSV 核显两级加速、副摄存储/事件归属合并、本地安全加固与标准 `.fpk` 安装包。 |
 
 ---

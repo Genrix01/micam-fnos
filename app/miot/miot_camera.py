@@ -90,6 +90,7 @@ class MiotCamera:
             raise RuntimeError("miot_camera_init 返回 %d" % rc)
 
         self._on_frame = None
+        self._on_status_cb = None
         self._statref = STAT_CB(self._on_status)
         self._rawref = RAW_CB(self._on_raw)
 
@@ -120,6 +121,12 @@ class MiotCamera:
     def _on_status(self, st):
         sys.stderr.write("[status] %d\n" % st)
         sys.stderr.flush()
+        cb = getattr(self, "_on_status_cb", None)
+        if cb:
+            try:
+                cb(int(st))
+            except Exception:
+                pass
 
     def _on_raw(self, hdr, data):
         if not self._on_frame:
@@ -631,8 +638,29 @@ def main():
             sys.stderr.flush()
             hub = None
 
+    stop = {"v": False, "reason": "", "rc": 0}
+    wstate = {"start_at": time.time(), "last_frame_at": 0.0, "got_frame": False}
+    FIRST_FRAME_TIMEOUT = 35.0
+    STALL_TIMEOUT = 45.0
+    DISCONNECT_GRACE = 5.0
+
+    def on_status(st):
+        # st == 1 为底层 DISCONNECTED；宽限期后或已出帧后断开，立即触发退出交由 Go 看门狗重连
+        if st == 1 and not stop["v"]:
+            if wstate["got_frame"] or (time.time() - wstate["start_at"] >= DISCONNECT_GRACE):
+                sys.stderr.write("[watchdog] 收到断线状态 [status] 1，退出以触发自动重连\n")
+                sys.stderr.flush()
+                stop["reason"] = "disconnected"
+                stop["rc"] = 6
+                stop["v"] = True
+
+    cam._on_status_cb = on_status
+
     def on_frame(codec, channel, ts, data):
         nonlocal n
+        now_f = time.time()
+        wstate["last_frame_at"] = now_f
+        wstate["got_frame"] = True
         # 无论单通道还是全通道录像，先把实时帧非阻塞广播给本机预览/抓拍订阅者
         if hub is not None:
             hub.publish(codec, channel, data, getattr(cam, "_last_frame_type", 0))
@@ -668,8 +696,9 @@ def main():
 
     cam._on_frame = on_frame
 
-    stop = {"v": False}
     def handler(sig, frm):
+        stop["reason"] = "signal"
+        stop["rc"] = 0
         stop["v"] = True
     signal.signal(signal.SIGTERM, handler)
     signal.signal(signal.SIGINT, handler)
@@ -678,13 +707,31 @@ def main():
         t0 = time.time()
         while not stop["v"]:
             time.sleep(0.5)
-            if args.segment <= 0 and time.time() - t0 >= 30:
+            now_w = time.time()
+            if args.segment <= 0 and now_w - t0 >= 30:
                 break
+            if args.segment > 0:
+                if wstate["got_frame"]:
+                    idle = now_w - wstate["last_frame_at"]
+                    if idle >= STALL_TIMEOUT:
+                        sys.stderr.write("[watchdog] 连续 %.0f 秒未收到视频帧，判定断流退出重连\n" % idle)
+                        sys.stderr.flush()
+                        stop["reason"] = "frame_stall"
+                        stop["rc"] = 6
+                        break
+                else:
+                    waited = now_w - wstate["start_at"]
+                    if waited >= FIRST_FRAME_TIMEOUT:
+                        sys.stderr.write("[watchdog] 启动 %.0f 秒仍未收到首帧，退出重连\n" % waited)
+                        sys.stderr.flush()
+                        stop["reason"] = "first_frame_timeout"
+                        stop["rc"] = 6
+                        break
     finally:
+        # 1. 先立即关闭并清理本机 FrameHub，防止预览/抓图误连死 Socket
         if hub is not None:
             hub.stop()
-        cam.stop()
-        cam.free()
+        # 2. 立即刷盘并转封装当前录像分片，保全断网前已录制画面
         if args.segment > 0:
             now = time.time()
             for ch, st in list(segs.items()):
@@ -693,9 +740,26 @@ def main():
             with remux_threads_lock:
                 pending = list(remux_threads)
             for t in pending:
-                t.join(timeout=65)
-    sys.stderr.write("[done] 累计 %d 帧\n" % n)
-    return 0
+                t.join(timeout=30)
+        # 3. 带 5 秒超时释放 C 闭源库，防止断网瞬间 miot_camera_stop/free 死锁导致进程假活
+        release_done = threading.Event()
+        def _release_c():
+            try:
+                cam.stop()
+                cam.free()
+            except Exception:
+                pass
+            finally:
+                release_done.set()
+        rt = threading.Thread(target=_release_c, daemon=True)
+        rt.start()
+        if not release_done.wait(timeout=5.0):
+            sys.stderr.write("[watchdog] C 库释放超时(5s)，强制退出以触发重连\n")
+            sys.stderr.flush()
+            os._exit(stop["rc"] or 6)
+    sys.stderr.write("[done] 累计 %d 帧 (reason=%s)\n" % (n, stop["reason"] or "normal"))
+    sys.stderr.flush()
+    return stop["rc"]
 
 
 if __name__ == "__main__":

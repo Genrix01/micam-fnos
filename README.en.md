@@ -1,4 +1,4 @@
-# MiCam for fnOS — Custom Edition (v1.0.0)
+# MiCam for fnOS — Custom Edition (v1.0.1)
 
 <p align="center">
   <img src="platform/fnos/app/ui/images/icon_256.png" width="108" height="108" alt="MiCam Logo" />
@@ -14,7 +14,7 @@
   <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.21+-00ADD8.svg" alt="Go 1.21+"></a>
   <a href="https://www.fnnas.com"><img src="https://img.shields.io/badge/fnOS-1.2+-green.svg" alt="fnOS Support"></a>
   <a href="DISCLAIMER.md"><img src="https://img.shields.io/badge/Legal-Disclaimer-orange.svg" alt="Legal Disclaimer"></a>
-  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0"></a>
+  <a href="../../releases"><img src="https://img.shields.io/badge/Release-v1.0.1-brightgreen.svg" alt="Release v1.0.1"></a>
   <a href="README.md"><img src="https://img.shields.io/badge/Lang-中文-lightgrey.svg" alt="Chinese Documentation"></a>
 </p>
 
@@ -47,7 +47,7 @@ Built and verified for **dual-lens cameras (e.g., CW500 Dual)** on **low-power x
 ## 🚀 Installation & Hardware Acceleration
 
 ### 1. Install via fnOS App Center (Recommended)
-1. Download `micam_1.0.0_amd64.fpk` from **[Releases](../../releases)** and verify with `SHA256SUMS.txt`.
+1. Download `micam_1.0.1_amd64.fpk` from **[Releases](../../releases)** and verify with `SHA256SUMS.txt`.
 2. Open fnOS **App Center → Manual Install** and upload the `.fpk`.
    - *Upgrading over an existing install preserves `/vol1/@appdata/micam/` (`.so` library, credentials, config, and all recordings) and automatically syncs the updated web UI.*
 

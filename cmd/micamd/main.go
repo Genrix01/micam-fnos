@@ -52,7 +52,7 @@ var appDestDir string
 // startedAt 进程启动时间（状态条显示「运行时间」用）
 var startedAt = time.Now()
 
-var appVersion = "1.0.0"
+var appVersion = "1.0.1"
 
 func main() {
 	checkMiotLib()

@@ -94,6 +94,20 @@ func (s *Server) fetchDeviceIPs() map[string]string {
 	return out
 }
 
+// forceRefreshDeviceIP 跳过 60 秒缓存，强制向云端查询一次最新局域网 IP（用于断网重连场景）。
+func (s *Server) forceRefreshDeviceIP(did string) string {
+	m := s.fetchDeviceIPs()
+	if len(m) > 0 {
+		ipCacheMu.Lock()
+		ipCacheMap = m
+		ipCacheAt = time.Now()
+		ip := m[did]
+		ipCacheMu.Unlock()
+		return ip
+	}
+	return ""
+}
+
 // resolveDeviceIP 解析设备 IP：实时优先，失败退回缓存。
 func (s *Server) resolveDeviceIP(dev *xiaomi.Device) (string, string) {
 	if ip := s.liveDeviceIP(dev.Did); ip != "" && ip != "0.0.0.0" && ip != "127.0.0.1" {

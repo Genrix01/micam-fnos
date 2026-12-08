@@ -206,6 +206,7 @@ func (s *Server) handleMiotLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cmd := exec.CommandContext(ctx, miot.PythonBin(), args...)
+	cmd.Env = withFastDNSEnv()
 	// 独立进程组：超时时能连 ffmpeg 子进程一起杀掉，不留孤儿。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

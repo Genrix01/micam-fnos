@@ -557,7 +557,7 @@ def main():
         os.makedirs(d, exist_ok=True)
         return d
 
-    def remux_worker(raw, codec, ch):
+    def remux_worker(raw, codec, ch, real_fps=0.0, end_ts=0.0):
         try:
             if not os.path.exists(raw) or os.path.getsize(raw) <= 1024:
                 try:
@@ -569,15 +569,22 @@ def main():
             in_fmt = "h264" if codec == 4 else "hevc"
             import shutil
             tmp_dst = dst + ".tmp.mkv"
-            subprocess.run(
-                [args.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                 "-f", in_fmt, "-i", raw, "-c", "copy", tmp_dst],
-                timeout=60)
+            ff_cmd = [args.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-fflags", "+genpts"]
+            if 5.0 <= real_fps <= 30.0:
+                ff_cmd += ["-r", "%.3f" % real_fps]
+            ff_cmd += ["-f", in_fmt, "-i", raw, "-c", "copy", tmp_dst]
+            subprocess.run(ff_cmd, timeout=120)
             if os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) > 1024:
                 shutil.move(tmp_dst, dst)
+                if end_ts > 0:
+                    try:
+                        os.utime(dst, (end_ts, end_ts))
+                    except Exception:
+                        pass
                 os.remove(raw)
-                print("[seg] ch%d %s (%d 字节, %s)" % (ch + 1, os.path.basename(dst),
-                                                     os.path.getsize(dst), in_fmt),
+                print("[seg] ch%d %s (%d 字节, %s, %.2ffps)" % (ch + 1, os.path.basename(dst),
+                                                               os.path.getsize(dst), in_fmt,
+                                                               real_fps if real_fps > 0 else 0.0),
                       file=sys.stderr, flush=True)
             else:
                 if os.path.exists(tmp_dst):
@@ -588,7 +595,7 @@ def main():
     def get_seg_state(ch):
         st = segs.get(ch)
         if st is None:
-            st = {"n": 0, "t0": time.time(), "fh": None, "path": None, "codec": None, "date": ""}
+            st = {"n": 0, "t0": time.time(), "fh": None, "path": None, "codec": None, "date": "", "frames": 0}
             segs[ch] = st
             seg_locks[ch] = threading.Lock()
         return st, seg_locks[ch]
@@ -602,10 +609,11 @@ def main():
         st["fh"] = open(st["path"], "wb")
         st["n"] += 1
         st["t0"] = now
+        st["frames"] = 0
         st["date"] = time.strftime("%Y-%m-%d", time.localtime(now))
 
     def seg_roll(ch, st, now, reopen=True):
-        """关闭当前分片并后台异步转封装（避免阻塞 C 回调线程）。"""
+        """关闭当前分片并后台异步转封装（按实测帧率写入精准 PTS，避免默认 25fps 加速缩短时长）。"""
         if st["fh"]:
             try:
                 st["fh"].close()
@@ -613,8 +621,14 @@ def main():
                 pass
             raw = st["path"]
             codec = st.get("codec")
+            elapsed = max(1.0, now - float(st.get("t0") or now))
+            frames = int(st.get("frames") or 0)
+            real_fps = 0.0
+            if frames >= 30 and elapsed >= 3.0:
+                real_fps = max(5.0, min(30.0, frames / elapsed))
             st["fh"] = None
-            t = threading.Thread(target=remux_worker, args=(raw, codec, ch), daemon=False)
+            st["frames"] = 0
+            t = threading.Thread(target=remux_worker, args=(raw, codec, ch, real_fps, now), daemon=False)
             t.start()
             with remux_threads_lock:
                 remux_threads[:] = [x for x in remux_threads if x.is_alive()]
@@ -685,6 +699,7 @@ def main():
                     st["codec"] = codec
                 try:
                     st["fh"].write(data)
+                    st["frames"] = int(st.get("frames") or 0) + 1
                 except Exception:
                     pass
                 # 到分片时长或跨零点自动切分

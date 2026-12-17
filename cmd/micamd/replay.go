@@ -301,14 +301,15 @@ func safeName(s string) string {
 // ---- 元数据缓存（时长）----
 
 type recMeta struct {
-	Duration float64 `json:"duration"`
-	Size     int64   `json:"size"`
-	ModTime  int64   `json:"modTime"`
+	Duration          float64 `json:"duration"`
+	ContainerDuration float64 `json:"containerDuration,omitempty"`
+	Size              int64   `json:"size"`
+	ModTime           int64   `json:"modTime"`
 }
 
 const (
 	probeMaxConcurrent = 2
-	probeMaxQueued     = 16
+	probeMaxQueued     = 128
 )
 
 var (
@@ -394,18 +395,39 @@ func scheduleSaveRecMeta() {
 	})
 }
 
-// probeDuration 取时长（带元数据缓存与智能码率估算，0毫秒极速响应，绝不阻塞任何 HTTP 请求）。
+// wallClockDuration 通过「文件名开始时间 -> 文件 ModTime」计算真实录制墙钟时长，
+// 0 毫秒响应且彻底摆脱硬编码码率估算偏差；对正在写入的 .265 也能实时反映真实已录时长。
+func wallClockDuration(path string, fi os.FileInfo, maxDur float64) float64 {
+	if fi == nil {
+		return 0
+	}
+	base := filepath.Base(path)
+	if len(base) < 15 {
+		return 0
+	}
+	startT, err := time.ParseInLocation("20060102_150405", base[:15], time.Local)
+	if err != nil {
+		return 0
+	}
+	diff := fi.ModTime().Sub(startT).Seconds()
+	if diff < 3.0 {
+		return 0
+	}
+	// 允许转封装耗时多出最多 180s，超过 maxDur 则夹紧为分片上限
+	if maxDur > 0 && diff > maxDur {
+		if diff <= maxDur+180.0 {
+			return maxDur
+		}
+		return 0
+	}
+	return diff
+}
+
+// probeDuration 取时长（优先真实墙钟时长 + 后台 ffprobe 精确容器时长校准，0 毫秒响应不阻塞）。
 func (s *Server) probeDuration(path string) float64 {
 	fi, err := os.Stat(path)
 	if err != nil || fi.Size() < 64*1024 {
 		return 0
-	}
-
-	metaMu.Lock()
-	m, ok := metaCache[path]
-	metaMu.Unlock()
-	if ok && m.Size == fi.Size() && m.ModTime == fi.ModTime().Unix() && m.Duration > 0 {
-		return m.Duration
 	}
 
 	maxDur := 300.0
@@ -414,19 +436,44 @@ func (s *Server) probeDuration(path string) float64 {
 			maxDur = seg
 		}
 	}
-
-	dur := float64(fi.Size()) / (260 * 1024)
-	if dur > maxDur {
-		dur = maxDur
-	} else if dur < 3.0 {
-		dur = 3.0
-	}
+	wallDur := wallClockDuration(path, fi, maxDur)
+	ext := strings.ToLower(filepath.Ext(path))
+	isRaw := ext == ".265" || ext == ".264"
 
 	metaMu.Lock()
-	metaCache[path] = recMeta{Duration: dur, Size: fi.Size(), ModTime: fi.ModTime().Unix()}
+	m, ok := metaCache[path]
 	metaMu.Unlock()
+	if ok && m.Size == fi.Size() && m.ModTime == fi.ModTime().Unix() && m.Duration > 0 {
+		// 兼容自动修正旧版 260KB/s 误算或旧 25fps 错封导致时间轴出现假黑洞的缓存条目
+		if wallDur > 60 && m.Duration < wallDur*0.85 {
+			m.Duration = wallDur
+			metaMu.Lock()
+			metaCache[path] = m
+			metaMu.Unlock()
+			scheduleSaveRecMeta()
+		}
+		if isRaw || m.ContainerDuration > 0 {
+			return m.Duration
+		}
+	}
 
-	// 对本地 SSD 录像异步后台精确探测，限制并发与排队上限，避免列表加载拉起大量 ffprobe 进程
+	dur := wallDur
+	if dur <= 0 {
+		// 兜底按 H.265 实际平均码率 ~90KB/s 估算（不再用偏高 3 倍的 260KB/s）
+		dur = float64(fi.Size()) / (90 * 1024)
+		if dur > maxDur {
+			dur = maxDur
+		} else if dur < 3.0 {
+			dur = 3.0
+		}
+	}
+
+	// 裸流 .265/.264 无容器头，直接返回精准墙钟时长即可，无需拉起 ffprobe
+	if isRaw {
+		return dur
+	}
+
+	// 对本地录像异步后台精确探测容器时长，供回放寻道与历史倍速文件比例映射使用
 	if probePathEligible(path) {
 		probePending.Lock()
 		queued := probeInFlight[path] || len(probeInFlight) >= probeMaxQueued
@@ -438,7 +485,7 @@ func (s *Server) probeDuration(path string) float64 {
 			return dur
 		}
 
-		go func(pth string, sz, mt int64) {
+		go func(pth string, sz, mt int64, wDur float64) {
 			defer func() {
 				probePending.Lock()
 				delete(probeInFlight, pth)
@@ -454,24 +501,28 @@ func (s *Server) probeDuration(path string) float64 {
 				"-threads", "1",
 				"-show_entries", "format=duration",
 				"-of", "csv=p=0", pth)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			cmd.Cancel = func() error {
-				if cmd.Process != nil && cmd.Process.Pid > 0 {
-					return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				}
-				return nil
-			}
-			cmd.WaitDelay = 500 * time.Millisecond
+			attachKillGroup(cmd)
 			out, perr := cmd.Output()
 			if perr == nil {
 				if realDur, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64); realDur > 0 {
+					displayDur := realDur
+					// 历史旧版未指定真实帧率封装的 25fps 文件，容器时长可能只有墙钟的 60%~85%；
+					// 时间轴按真实墙钟时长展示（消除假黑洞），同时保存 ContainerDuration 供播放寻道按比例映射。
+					if wDur > 60 && realDur < wDur*0.90 {
+						displayDur = wDur
+					}
 					metaMu.Lock()
-					metaCache[pth] = recMeta{Duration: realDur, Size: sz, ModTime: mt}
+					metaCache[pth] = recMeta{
+						Duration:          displayDur,
+						ContainerDuration: realDur,
+						Size:              sz,
+						ModTime:           mt,
+					}
 					metaMu.Unlock()
 					scheduleSaveRecMeta()
 				}
 			}
-		}(path, fi.Size(), fi.ModTime().Unix())
+		}(path, fi.Size(), fi.ModTime().Unix(), wallDur)
 	}
 
 	return dur
@@ -612,23 +663,23 @@ func (s *Server) triggerAutoRemuxOpt(root string, forceRecent bool) {
 			if ext == ".264" {
 				inFmt = "h264"
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			tmpDst := filepath.Join(os.TempDir(), filepath.Base(dst)+fmt.Sprintf(".%d.mkv", time.Now().UnixNano()))
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			tmpDst := dst + ".tmp.mkv"
 			cmd := exec.CommandContext(ctx, s.ffmpegPath(), "-hide_banner", "-loglevel", "error", "-y",
-				"-f", inFmt, "-i", pth, "-c", "copy", tmpDst)
+				"-fflags", "+genpts", "-r", "15", "-f", inFmt, "-i", pth, "-c", "copy", tmpDst)
+			attachKillGroup(cmd)
 			if err := cmd.Run(); err == nil {
 				if fi, e := os.Stat(tmpDst); e == nil && fi.Size() > 1024 {
-					if data, rerr := os.ReadFile(tmpDst); rerr == nil {
-						if werr := os.WriteFile(dst, data, 0o644); werr == nil {
-							_ = os.Remove(pth)
-							count++
-							logf("[replay] 自动封装孤立录像完成: %s -> %s (%.2fMB)",
-								filepath.Base(pth), filepath.Base(dst), float64(fi.Size())/(1<<20))
-						}
+					if rerr := os.Rename(tmpDst, dst); rerr == nil {
+						_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+						_ = os.Remove(pth)
+						count++
+						logf("[replay] 自动封装孤立录像完成: %s -> %s (%.2fMB)",
+							filepath.Base(pth), filepath.Base(dst), float64(fi.Size())/(1<<20))
 					}
 				}
 			}
+			cancel()
 			_ = os.Remove(tmpDst)
 			return nil
 		})
@@ -950,6 +1001,21 @@ func (s *Server) handleRecPlay(w http.ResponseWriter, r *http.Request) {
 		rawFmt = "h264"
 	}
 	actualFile := filepath.Base(src)
+
+	// 兼容旧版 25fps 错封导致容器时长短于真实墙钟时长的历史 .mkv：按比例映射寻道偏移，确保点哪播哪不越界回退 0 秒
+	if start > 0 && !isRawElem {
+		metaMu.Lock()
+		m, ok := metaCache[src]
+		metaMu.Unlock()
+		if ok && m.Duration > 60 && m.ContainerDuration > 30 && m.ContainerDuration < m.Duration*0.92 {
+			mapped := start * (m.ContainerDuration / m.Duration)
+			if mapped > m.ContainerDuration-2 {
+				mapped = math.Max(0, m.ContainerDuration-2)
+			}
+			logf("[replay] 历史倍速容器寻道映射 %s: 墙钟 %.1fs -> 容器 %.1fs", actualFile, start, mapped)
+			start = mapped
+		}
+	}
 
 	// 选编码器（仅缓存未命中且需要转码时才使用，Direct Stream 仅在降级时用到）
 	enc, encArgs := s.pickFileEncoder(src)

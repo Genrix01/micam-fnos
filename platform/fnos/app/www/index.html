@@ -21584,13 +21584,14 @@ function restorePos(f, v){
 
 // ---- 清理 ----
 function cleanupRecordings(){
-  api('/api/recordings/cleanup-preview').then(function(d){
-    if(!d.fileCount){ toast('没有可清理的文件（保留 ' + d.keepDays + ' 天）', 'ok'); return; }
-    if(!confirm('将清理 ' + d.fileCount + ' 个文件，释放 ' + fmtSizeMB(d.totalMB) + '\n保留最近 ' + d.keepDays + ' 天\n\n确定？')) return;
+  api('/api/storage/cleanup-preview').then(function(d){
+    var keepDays = d.keepDays || 7;
+    if(!d.fileCount){ toast('没有可清理的文件（保留 ' + keepDays + ' 天）', 'ok'); return; }
+    if(!confirm('将清理 ' + d.fileCount + ' 个文件，释放 ' + fmtSizeMB(d.totalMB) + '\n保留最近 ' + keepDays + ' 天\n\n确定？')) return;
     api('/api/recordings/cleanup', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ days: String(d.keepDays || 7), allPools: true })
+      body: JSON.stringify({ days: String(keepDays), allPools: true })
     }).then(function(r){
       toast('已清理 ' + (r.deleted||0) + ' 个，释放 ' + fmtSizeMB(r.freedMB||0), 'ok');
       setTimeout(function(){ page='recordings'; render(); }, 1200);
@@ -22814,6 +22815,8 @@ function bindStorage(c, cams){
       if(cleanEstDetail) cleanEstDetail.innerHTML = details.join('<br>') || '可立即释放存储空间';
     }).catch(function(err){
       if(cleanEstStatus) cleanEstStatus.textContent = '查询失败';
+      if(cleanSubmit) cleanSubmit.disabled = true;
+      if(cleanSubmitTxt) cleanSubmitTxt.textContent = '估算失败，暂不可清理';
     });
   }
 

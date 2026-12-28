@@ -754,7 +754,7 @@ func (s *Server) handleRecDates(w http.ResponseWriter, r *http.Request) {
 					if agg[clipDate] == nil {
 						agg[clipDate] = &dayInfo{Date: clipDate}
 					}
-					fKey := clipDate + "/" + f.Name()
+					fKey := filepath.Base(d) + "/" + clipDate + "/" + f.Name()
 					if seenFiles[fKey] {
 						continue
 					}
@@ -834,7 +834,7 @@ func (s *Server) handleRecList(w http.ResponseWriter, r *http.Request) {
 		for _, n := range names {
 			for _, root := range roots {
 				for _, f := range s.collectRecFiles(root, n, date) {
-					dedupKey := n + "/" + f.Name
+					dedupKey := f.Dev + "/" + f.Date + "/" + f.Name
 					if seen[dedupKey] {
 						continue
 					}
@@ -859,10 +859,11 @@ func (s *Server) handleRecList(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[string]bool)
 	for _, root := range roots {
 		for _, f := range s.collectRecFiles(root, name, date) {
-			if seen[f.Name] {
+			dedupKey := f.Dev + "/" + f.Date + "/" + f.Name
+			if seen[dedupKey] {
 				continue
 			}
-			seen[f.Name] = true
+			seen[dedupKey] = true
 			out = append(out, f)
 		}
 	}

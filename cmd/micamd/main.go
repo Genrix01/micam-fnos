@@ -52,7 +52,7 @@ var appDestDir string
 // startedAt 进程启动时间（状态条显示「运行时间」用）
 var startedAt = time.Now()
 
-var appVersion = "1.0.2"
+var appVersion = "1.0.3"
 
 func main() {
 	checkMiotLib()
@@ -751,7 +751,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/recordings", s.handleRecordings)            // GET 列表 / POST 开始
 	mux.HandleFunc("/api/recordings/stop", s.handleRecordStop)       // POST 停止
 	mux.HandleFunc("/api/recordings/files", s.handleRecordFiles)     // GET 文件列表
-	mux.HandleFunc("/api/recordings/cleanup", s.handleRecordCleanup) // POST 清理
+	mux.HandleFunc("/api/recordings/cleanup", s.handleRecordCleanup)          // POST 清理
+	mux.HandleFunc("/api/recordings/cleanup-preview", s.handleCleanupPreview) // GET 清理预览兼容别名
 
 	// 录像回放
 	mux.HandleFunc("/api/recordings/dates", s.handleRecDates)

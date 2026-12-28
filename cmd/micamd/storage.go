@@ -239,6 +239,14 @@ type cleanupItem struct {
 	Pool      string    `json:"pool"`
 }
 
+func validCleanupDays(raw string) bool {
+	if raw == "all" || raw == "0" {
+		return true
+	}
+	n, err := strconv.Atoi(raw)
+	return err == nil && n > 0 && n <= 36500 && strconv.Itoa(n) == raw
+}
+
 func parseCleanupDeadline(daysStr string, keepDays int) (cleanAll bool, deadline time.Time) {
 	now := time.Now()
 	s := strings.TrimSpace(daysStr)
@@ -399,12 +407,27 @@ func (s *Server) handleCleanupPreview(w http.ResponseWriter, r *http.Request) {
 	if daysParam == "" && keepDaysParam != "" {
 		daysParam = keepDaysParam
 	}
+	if daysParam != "" && !validCleanupDays(daysParam) {
+		writeErr(w, http.StatusBadRequest, "清理范围无效")
+		return
+	}
+	defaultKeepDays := 7
+	if s.cfg != nil && s.cfg.RecordKeepDays > 0 {
+		defaultKeepDays = s.cfg.RecordKeepDays
+	}
 	targetDev := strings.TrimSpace(r.URL.Query().Get("device"))
 	protectAI := r.URL.Query().Get("protectAI") == "1" || r.URL.Query().Get("protectAI") == "true"
 	includeCache := r.URL.Query().Get("cleanCache") == "1" || r.URL.Query().Get("cleanCache") == "true"
-	allPools := r.URL.Query().Get("allPools") != "0"
+	allPools := true
+	if value := strings.TrimSpace(r.URL.Query().Get("allPools")); value != "" {
+		var err error
+		if allPools, err = strconv.ParseBool(value); err != nil {
+			writeErr(w, http.StatusBadRequest, "存储池选择无效")
+			return
+		}
+	}
 
-	cleanAll, deadline := parseCleanupDeadline(daysParam, 0)
+	cleanAll, deadline := parseCleanupDeadline(daysParam, defaultKeepDays)
 
 	var roots []string
 	if allPools {
@@ -434,8 +457,14 @@ func (s *Server) handleCleanupPreview(w http.ResponseWriter, r *http.Request) {
 		sampleFiles = sampleFiles[:sampleLimit]
 	}
 
+	effectiveKeepDays := defaultKeepDays
+	if n, err := strconv.Atoi(daysParam); err == nil && n >= 0 {
+		effectiveKeepDays = n
+	}
+
 	writeJSON(w, 200, map[string]any{
 		"days":             daysParam,
+		"keepDays":         effectiveKeepDays,
 		"deadline":         deadline.Format("2006-01-02 15:04:05"),
 		"fileCount":        len(files),
 		"totalMB":          totalMB,
